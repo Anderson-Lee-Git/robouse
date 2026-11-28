@@ -3,6 +3,8 @@ read unless its variable is set.
 
 - ROBOUSE_CLAUDE_TOKEN_FILE: a shell-style env file of Claude Code OAuth tokens (`NAME=token` lines; every non-empty
   value is a token), used in turn when neither ANTHROPIC_API_KEY nor CLAUDE_CODE_OAUTH_TOKEN is set.
+  ROBOUSE_CLAUDE_TOKEN=<NAME> picks exactly that entry instead of rotating; an unknown or empty name is an error, never a
+  fallback to another entry.
 - ROBOUSE_CODEX_AUTH_DIR: a folder of Codex logins (`<account>.json`, each a copy of a `codex login` auth.json), used in
   turn instead of ~/.codex/auth.json when OPENAI_API_KEY is not set.
 
@@ -36,9 +38,27 @@ def read_env_file(path: Path) -> dict[str, str]:
 
 
 def claude_tokens() -> list[str]:
-    """Claude Code OAuth tokens from $ROBOUSE_CLAUDE_TOKEN_FILE, in a stable order (by name); [] when it is not set."""
+    """Claude Code OAuth tokens from $ROBOUSE_CLAUDE_TOKEN_FILE, in a stable order (by name); [] when it is not set.
+
+    With $ROBOUSE_CLAUDE_TOKEN set, only the entry of that name: RuntimeError when the file is not set or has no
+    non-empty entry of that name (never another entry instead)."""
     f = _location("ROBOUSE_CLAUDE_TOKEN_FILE")
+    name = config.env("ROBOUSE_CLAUDE_TOKEN").strip()
+    if name:
+        token = read_env_file(f).get(name, "") if f else ""
+        if not token:
+            raise RuntimeError(
+                f"ROBOUSE_CLAUDE_TOKEN={name}: no such non-empty entry in ROBOUSE_CLAUDE_TOKEN_FILE"
+                f" (entries: {', '.join(claude_token_names()) or 'none'})"
+            )
+        return [token]
     return [v for _, v in sorted(read_env_file(f).items()) if v] if f else []
+
+
+def claude_token_names() -> list[str]:
+    """Names of the non-empty entries in $ROBOUSE_CLAUDE_TOKEN_FILE, sorted (never the tokens)."""
+    f = _location("ROBOUSE_CLAUDE_TOKEN_FILE")
+    return sorted(k for k, v in read_env_file(f).items() if v) if f else []
 
 
 def codex_accounts() -> list[Path]:

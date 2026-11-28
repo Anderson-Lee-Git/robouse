@@ -77,6 +77,14 @@ def test_credential_pools_are_opt_in(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("ROBOUSE_CLAUDE_TOKEN_FILE", str(tokens))
     monkeypatch.setenv("ROBOUSE_CODEX_AUTH_DIR", str(pool))
     assert _maintainer.claude_tokens() == ["tok-a", "tok-b"]
+    assert _maintainer.claude_token_names() == ["A", "B"]
+    monkeypatch.setenv("ROBOUSE_CLAUDE_TOKEN", "B")
+    assert _maintainer.claude_tokens() == ["tok-b"]
+    for missing in ("C", "EMPTY"):
+        monkeypatch.setenv("ROBOUSE_CLAUDE_TOKEN", missing)
+        with pytest.raises(RuntimeError, match=f"ROBOUSE_CLAUDE_TOKEN={missing}"):
+            _maintainer.claude_tokens()
+    monkeypatch.delenv("ROBOUSE_CLAUDE_TOKEN")
     assert _maintainer.codex_accounts() == [pool / "one.json"]
     monkeypatch.setenv("ROBOUSE_CONFIG_DIR", str(tmp_path / "cfg"))
     monkeypatch.delenv("ROBOUSE_SANDBOX_DENY", raising=False)
