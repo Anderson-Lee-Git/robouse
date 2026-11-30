@@ -30,7 +30,7 @@ from . import extensions as X
 from . import motion
 from .assets import model_root
 from .ik import IK, mat_quat, straight_poses
-from .package import Episode, PackageError, check_scene
+from .package import Episode, PackageError, check_flexes, check_scene
 from .robot import (
     ARM_PREFIX,
     CONTROL_DT,
@@ -253,6 +253,7 @@ class HouseholdSim:
         except Exception as e:  # noqa: BLE001 - an authoring error, raised before the episode starts
             raise PackageError(f"scene does not compile with the robot: {str(e)[:200]}") from None
         apply_near_clip(self.model)
+        check_flexes(self.model, episode.trace)
         self.data = mujoco.MjData(self.model)
         m = self.model
         jid = [mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, ARM_PREFIX + j) for j in self.rs.arm_joints]
