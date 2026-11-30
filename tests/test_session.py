@@ -73,6 +73,21 @@ def test_budget_and_first_success_mode(tmp_path) -> None:
     ep.close()
 
 
+def test_explicit_null_disables_the_step_horizon(tmp_path, monkeypatch) -> None:
+    # A backend may still advertise its legacy finite default. The episode's explicit null wins.
+    monkeypatch.setattr(
+        S, "make_backend", lambda spec: FakeBackend({k: v for k, v in spec.items() if k != "max_steps"})
+    )
+    ep = episode(tmp_path, max_steps=None)
+    ep.steps = 45_001
+    reply = ep.handle({"op": "act", "action": [0, 0, 0, -1], "repeat": 2})["result"]
+    assert reply["executed_steps"] == 2 and ep.steps == 45_003
+    assert not ep.finished and ep.result == {}
+    assert ep.handle({"op": "info"})["result"]["embodiment"]["budgets"]["max_steps"] is None
+    ep.handle({"op": "done"})
+    ep.close()
+
+
 def test_skills_move_to_grip_and_closed_loop(tmp_path) -> None:
     ep = episode(tmp_path)
     r = ep.handle({"op": "move_to", "pos": [0.05, 0, 0]})["result"]
@@ -117,7 +132,8 @@ def test_a_judge_that_raises_scores_zero(tmp_path) -> None:
     ep.close()
 
 
-def test_serve_over_the_socket(tmp_path, sock_dir, monkeypatch) -> None:
+@pytest.mark.parametrize("max_wall_s", [1800, None])
+def test_serve_over_the_socket(tmp_path, sock_dir, monkeypatch, max_wall_s) -> None:
     from robouse.agent_cli import _send
 
     sock = str(sock_dir / "s.sock")
@@ -125,7 +141,13 @@ def test_serve_over_the_socket(tmp_path, sock_dir, monkeypatch) -> None:
     out: dict = {}
     th = threading.Thread(
         target=lambda: out.update(
-            S.serve({"id": "t", "backend": "fake", "linger_s": 0}, tmp_path / "run", sock, ready_file=ready)
+            S.serve(
+                {"id": "t", "backend": "fake", "linger_s": 0},
+                tmp_path / "run",
+                sock,
+                ready_file=ready,
+                max_wall_s=max_wall_s,
+            )
         )
     )
     th.start()

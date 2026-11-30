@@ -82,7 +82,8 @@ class Episode:
             attach(self.run_dir)
         self.mode = str(getattr(self.backend, "mode", "sim"))  # sim | real | hil-mock (the sim/real axis)
         self.seed = int(spec.get("seed", 0) if seed is None else seed)
-        self.max_steps = int(spec.get("max_steps", getattr(self.backend, "max_steps", 500)))
+        step_limit = spec.get("max_steps", getattr(self.backend, "max_steps", 500))
+        self.max_steps = None if step_limit is None else int(step_limit)
         self.settle_steps = int(getattr(self.backend, "settle_steps", SETTLE_STEPS))
         self.frame_every = int(spec.get("frame_every", 2))
         self.skills_enabled = bool(spec.get("skills", True))
@@ -245,7 +246,7 @@ class Episode:
                 resp["result"]["notes"] = notes
             else:
                 resp["notes"] = notes
-        if not self.finished and self.steps >= self.max_steps:
+        if not self.finished and self._step_budget_exhausted():
             self.finish("budget_exhausted", "")
         if self.finished and op in MOTION_OPS and resp.get("ok") and isinstance(resp.get("result"), dict):
             resp["result"]["episode"] = f"finished: {FINISH_MESSAGES.get(self.outcome or '', self.outcome)}"
@@ -362,7 +363,9 @@ class Episode:
 
     def _embodiment_info(self) -> dict:
         try:
-            return {"embodiment": embodiment_dict(self.backend)}
+            embodiment = embodiment_dict(self.backend)
+            embodiment["budgets"] = {**embodiment.get("budgets", {}), "max_steps": self.max_steps}
+            return {"embodiment": embodiment}
         except Exception as e:  # noqa: BLE001 - a declaration bug must not break `robo info`
             log.warning("embodiment of %s: %s: %s", self.backend.name, type(e).__name__, e)
             return {}
@@ -426,7 +429,10 @@ class Episode:
         return {"ok": True, "result": {**result, "images": images, "format": fmt}}
 
     def _budget_left(self) -> bool:
-        return self.steps < self.max_steps and not self.finished
+        return not self._step_budget_exhausted() and not self.finished
+
+    def _step_budget_exhausted(self) -> bool:
+        return self.max_steps is not None and self.steps >= self.max_steps
 
     def act(self, action: Any, repeat: int) -> dict:
         spec = self.backend.action_spec
@@ -528,7 +534,7 @@ class Episode:
         run = _hook(self.backend, "run_skill")
         if run is None:
             return {"ok": False, "error": "no named skills in this task; see `robo info`"}
-        if self.steps >= self.max_steps:
+        if self._step_budget_exhausted():
             return {"ok": False, "error": "step budget exhausted"}
         out = run(name, [str(a) for a in args])
         self.steps += 1
@@ -552,7 +558,7 @@ class Episode:
         while True:
             if not self._budget_left():
                 gen.close()
-                out = {"stopped": "step budget exhausted" if self.steps >= self.max_steps else "episode finished"}
+                out = {"stopped": "step budget exhausted" if self._step_budget_exhausted() else "episode finished"}
                 break
             try:
                 action = next(gen)
@@ -707,7 +713,7 @@ def serve(
     run_dir: Path,
     sock_path: str,
     workspace: Path | None = None,
-    max_wall_s: float = 1800,
+    max_wall_s: float | None = 1800,
     ready_file: Path | None = None,
     secrets: dict | None = None,
 ) -> dict:
@@ -725,12 +731,12 @@ def serve(
     srv.settimeout(1.0)
     if ready_file:
         Path(ready_file).write_text(sock_path)
-    deadline = time.time() + max_wall_s
+    deadline = None if max_wall_s is None else time.time() + max_wall_s
     stop_after: float | None = None
     try:
         while True:
             ep.idle()  # real robots: the arm is watched while the agent thinks (at most once a second)
-            if time.time() > deadline and not ep.finished:
+            if deadline is not None and time.time() > deadline and not ep.finished:
                 ep.finish("wall_time_exhausted", "")
             if ep.finished and stop_after is None:
                 stop_after = time.time() + float(spec.get("linger_s", 5))

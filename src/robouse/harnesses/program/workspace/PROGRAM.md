@@ -19,7 +19,7 @@ is not read for scoring; only a submission is. A trial that ends with neither a 
 robo-dev look                       # a fresh reset: both camera views and the robot's state
 robo-dev run [FILE]                 # run FILE (default solution/solve.py) on a fresh reset; not scored
         [--keyframes N]             #   keyframes after the first N motion calls (default 24), plus reset and end
-        [--timeout S]               #   stop the program after S seconds (default 1800)
+        [--timeout S]               #   optional explicit cutoff; no wall-clock cutoff by default
 robo-dev submit [FILE]              # submit FILE (default solution/solve.py); you may resubmit, the last counts
 robo-dev give-up "REASON"           # end the scored episode without running a program, with REASON; a later
                                     #   submission replaces it
@@ -50,8 +50,7 @@ The program is restricted Python, checked before it runs (a run or a submission 
 - `print` goes to `stdout.txt` in development; in the scored run it is recorded but read by no one.
 
 A failed tool call raises an exception (catch it as `Exception`). The program does not end the episode: when
-`solve` returns, Robo Use does. Every simulated step counts against the task's budget ({{max_steps}} steps);
-when the budget is used up the episode ends and further motion calls fail.
+`solve` returns, Robo Use does. Every simulated step counts in the recorded trajectory. {{step_horizon}}
 
 ## `robo`
 

@@ -262,7 +262,8 @@ class Api:
         self.on_call = on_call
         self.after_motion = after_motion
         self.steps_used = int(info.get("steps_used") or 0)
-        self.max_steps = int(info.get("max_steps") or 0)
+        step_limit = info.get("max_steps", 0)
+        self.max_steps = None if step_limit is None else int(step_limit)
         self.finished: str | None = None  # the episode's ending, once a reply says it finished
         self.calls = 0
         skills = [s for s in info.get("skills") or [] if isinstance(s, str)]

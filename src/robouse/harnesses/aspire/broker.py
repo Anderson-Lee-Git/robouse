@@ -283,7 +283,7 @@ class PracticeBroker:
         protected: set,
         max_episodes: int,
         workers: int,
-        episode_wall_s: float,
+        episode_wall_s: float | None,
         split: str | None = None,
         snapshot: Callable[[], dict] | None = None,
     ):
@@ -294,7 +294,7 @@ class PracticeBroker:
         self.protected = set(protected)
         self.max_episodes = int(max_episodes)
         self.workers = max(1, int(workers))
-        self.episode_wall_s = float(episode_wall_s)
+        self.episode_wall_s = None if episode_wall_s is None else float(episode_wall_s)
         self.split = split
         self.snapshot = snapshot
         self.token = secrets.token_urlsafe(18)  # the agent's: cap-harness calls the broker with it
@@ -410,7 +410,14 @@ class PracticeBroker:
         sock = f"/tmp/robouse-{uuid.uuid4().hex[:12]}.sock"
         ready = run_dir / "ready"
         cmd = [sys.executable, "-m", "robouse.cli", "serve", "--task", str(self.task_path), "--run-dir", str(run_dir)]
-        cmd += ["--socket", sock, "--ready-file", str(ready), "--max-wall-s", str(self.episode_wall_s)]
+        cmd += [
+            "--socket",
+            sock,
+            "--ready-file",
+            str(ready),
+            "--max-wall-s",
+            "none" if self.episode_wall_s is None else str(self.episode_wall_s),
+        ]
         cmd += ["--seed", str(seed), "--secrets-stdin"] + (["--split", self.split] if self.split else [])
         from ...runner.trial import without_provider_keys
 
@@ -504,7 +511,8 @@ class PracticeBroker:
         return sorted(
             str(p.relative_to(ep.run_dir))
             for p in ep.run_dir.rglob("*")
-            if p.is_file() and not p.name.startswith(".condition-")
+            if p.is_file()
+            and not p.name.startswith(".condition-")
             and p.name not in {"ready", "server.log", STATE_TRACE_FILE, *PRIVATE_CONDITION_FILES}
         )
 

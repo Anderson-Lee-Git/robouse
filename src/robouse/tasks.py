@@ -49,8 +49,10 @@ class Task:
         return self.body
 
     @property
-    def agent_timeout_s(self) -> float:
-        return float(self.meta.get("agent", {}).get("timeout_sec", 900))
+    def agent_timeout_s(self) -> float | None:
+        """Explicit null means no wall-clock cutoff; absence keeps the legacy default."""
+        value = self.meta.get("agent", {}).get("timeout_sec", 900)
+        return None if value is None else float(value)
 
     @property
     def agent_max_turns(self) -> int | None:

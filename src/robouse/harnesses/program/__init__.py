@@ -243,6 +243,13 @@ def prepare_workspace(ws: Path, values: dict, robot_framing: str = "simulated") 
     own.mkdir(parents=True, exist_ok=True)
     (own / "driver.py").write_text(f"#!{py}\n" + driver_source())
     text = frame_program_doc((HERE / "workspace" / "PROGRAM.md").read_text(), robot_framing)
+    steps = values.get("max_steps")
+    text = text.replace(
+        "{{step_horizon}}",
+        "There is no episode step or simulated-time cutoff."
+        if steps is None
+        else f"The task's budget is {steps} steps; when it is used up the episode ends and further motion calls fail.",
+    )
     for k, v in values.items():
         text = text.replace("{{" + k + "}}", str(v))
     (ws / "PROGRAM.md").write_text(text)
@@ -276,12 +283,13 @@ def build(harness: str, model: str, prompt: str, workspace: Path, task: Any, env
     seed = int(facts["seed"]) if facts.get("seed") is not None else int(task.spec.get("seed", 0))
     max_runs = int(config.env("ROBOUSE_PROGRAM_DEV_RUNS") or 40)
     workers = int(config.env("ROBOUSE_PROGRAM_DEV_WORKERS") or 2)
-    timeout_s = float(facts.get("timeout_s") or MIN_TIMEOUT_S)
-    reserve = min(1800.0, max(300.0, 0.15 * timeout_s))
+    timeout_s = facts.get("timeout_s", task.agent_timeout_s)
+    reserve = None if timeout_s is None else min(1800.0, max(300.0, 0.15 * timeout_s))
     ws = Path(workspace).resolve()
     reader = WorkspaceReader(ws)
     own_dir = ws / ".robouse" / "program"
-    max_steps = int(task.spec.get("max_steps") or 0)
+    step_limit = task.spec.get("max_steps", 0)
+    max_steps = None if step_limit is None else int(step_limit)
     prepare_workspace(ws, {"max_runs": max_runs, "max_steps": max_steps}, env.get(ROBOT_FRAMING_ENV, "simulated"))
     rec = tdir / "program"
 
@@ -314,12 +322,12 @@ def build(harness: str, model: str, prompt: str, workspace: Path, task: Any, env
         set(),
         max_runs,
         workers,
-        float(task.agent_timeout_s),
+        task.agent_timeout_s,
         split=facts.get("split"),
         snapshot=snapshot,
     )
-    practice_s = max(60.0, timeout_s - reserve)
-    broker.deadline = time.time() + practice_s
+    practice_s = None if timeout_s is None else max(60.0, timeout_s - reserve)
+    broker.deadline = None if practice_s is None else time.time() + practice_s
     url = broker.start()
     env["ROBOUSE_PRACTICE_URL"] = url  # also lets the macOS sandbox allow this local port
     key_file = own_dir / "driver.key"  # the freeze key: the driver reads and deletes it before the agent starts
@@ -329,7 +337,13 @@ def build(harness: str, model: str, prompt: str, workspace: Path, task: Any, env
         (HERE / "prompt.md")
         .read_text()
         .replace("{{max_runs}}", str(max_runs))
-        .replace("{{minutes}}", str(int(practice_s // 60)))
+        .replace(
+            "{{development_time}}",
+            "There is no wall-clock cutoff for development or final execution."
+            if practice_s is None
+            else f"You have about {int(practice_s // 60)} minutes before development stops "
+            "(`robo-dev status` shows the minutes left); then the last submission is scored as it stands.",
+        )
     )
     from .. import ROBOT_FRAMING_ENV, frame_prompt
 
@@ -357,7 +371,7 @@ def build(harness: str, model: str, prompt: str, workspace: Path, task: Any, env
         "scored_seed": seed,
         "dev_runs": max_runs,
         "dev_workers": workers,
-        "practice_deadline_s": round(practice_s),
+        "practice_deadline_s": None if practice_s is None else round(practice_s),
         "effort": _flag(inner.cmd, "--effort"),
         # Claude Code's cap, or Codex's (turncap.py, which the runner applies)
         "agent_max_turns": int(t)

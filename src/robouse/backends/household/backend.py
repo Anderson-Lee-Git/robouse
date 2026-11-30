@@ -95,7 +95,7 @@ class HouseholdBackend(Backend):
         if self.control not in ("eef", "joint", "text"):
             raise ValueError(f"control must be eef, joint or text, not {self.control!r}")
         self.max_steps = self.ep.max_steps
-        if "max_steps" in spec and not 1 <= int(spec["max_steps"]) <= P.MAX_STEPS_CAP:
+        if spec.get("max_steps") is not None and not 1 <= int(spec["max_steps"]) <= P.MAX_STEPS_CAP:
             raise ValueError(f"max_steps must be 1 to {P.MAX_STEPS_CAP}")
         self.camera = str(spec.get("camera", "camera_2"))
         self.render_size = self.ep.render_size

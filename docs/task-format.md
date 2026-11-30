@@ -34,7 +34,14 @@ robouse:
 A Sawyer robot arm with a two-finger gripper stands at a table ...
 ```
 
-`schema_version`, `task`, `metadata`, `agent` and `verifier` are BenchFlow's task fields. Robo Use reads `agent.timeout_sec` (the harness's wall-clock limit, default 900 s) and the `robouse:` block.
+`schema_version`, `task`, `metadata`, `agent` and `verifier` are BenchFlow's task fields. Robo Use reads `agent.timeout_sec` (the harness's wall-clock limit, default 900 s when absent) and the `robouse:` block.
+
+For the native runner, explicit `agent.timeout_sec: null` disables the episode wall-clock cutoff, including
+program development, practice episodes and final submitted-code execution. It does not select the legacy program
+harness timeout. The native episode server accepts `--max-wall-s none`. Explicit `robouse.max_steps: null` disables
+the episode step horizon, including for a household package that retains a finite historical default. Null is
+recorded as null, not infinity or an arbitrarily large number. Explicit stop signals, spending limits, configured
+turn caps and physical safety stops still apply. Missing fields retain their legacy behavior for other suites.
 
 ## The robouse block
 

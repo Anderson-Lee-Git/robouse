@@ -100,14 +100,19 @@ def test_the_driver_is_aspire_s_with_this_harness_s_words() -> None:
     assert "[program]" in src and "aspire: " not in src
 
 
-def test_a_trial_scores_the_last_submission_and_development_runs_tell_no_verdict(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("timeout", [900, None])
+def test_a_trial_scores_the_last_submission_and_development_runs_tell_no_verdict(
+    tmp_path, monkeypatch, timeout
+) -> None:
     pytest.importorskip("mujoco")
     from robouse.runner import run_trial
     from robouse.tasks import load_task
 
     _scripted_agent(monkeypatch)
     monkeypatch.setenv("ROBOUSE_SANDBOX", "0")
-    res = run_trial(load_task(CUBEPICK / "cubepick-reach-layout-0"), "program", "", tmp_path / "job", timeout=900)
+    task = load_task(CUBEPICK / "cubepick-reach-layout-0")
+    task.meta["agent"]["timeout_sec"] = timeout
+    res = run_trial(task, "program", "", tmp_path / "job", timeout=timeout)
     assert res["exception"] is None, res
     assert res["reward"] == 1.0, res
     trial = tmp_path / "job" / res["trial"]
@@ -126,8 +131,11 @@ def test_a_trial_scores_the_last_submission_and_development_runs_tell_no_verdict
     assert all(f.endswith("-act.png") for f in rep["frames"][1:])
     assert summary["keyframe_cameras"] == ["top"]
     status = rep["status"][1]
-    assert set(status) == {"runs", "max_runs", "submissions", "last_submission", "frozen", "minutes_left"}
-    assert 0 < status["minutes_left"] <= 15  # a 900 s trial
+    assert set(status) == {"runs", "max_runs", "submissions", "last_submission", "frozen"} | (
+        {"minutes_left"} if timeout is not None else set()
+    )
+    if timeout is not None:
+        assert 0 < status["minutes_left"] <= 15  # a 900 s trial
     assert rep["episode_seed"] is None  # the agent never picks the seed
     assert "outcome" not in rep["status_op"]["result"]
     assert rep["finish"] == {"ended": True, "steps_used": 0}
@@ -145,6 +153,9 @@ def test_a_trial_scores_the_last_submission_and_development_runs_tell_no_verdict
     assert len(list((trial / "program" / "practice").iterdir())) == 3
     cfg = json.loads((trial / "config.json").read_text())
     assert cfg["harness_config"]["dev_runs"] == 40
+    assert cfg["agent_timeout_s"] == timeout
+    if timeout is None:
+        assert cfg["harness_config"]["practice_deadline_s"] is None
 
 
 def test_a_trial_without_a_submission_gives_up(tmp_path, monkeypatch) -> None:

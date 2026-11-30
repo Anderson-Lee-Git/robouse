@@ -114,9 +114,9 @@ def _make_workspace(task: Task) -> Path:
     return ws
 
 
-def _wait_ready(p: Path, proc: subprocess.Popen, timeout: float = 120, log: Path | None = None) -> None:
-    t = time.time() + timeout
-    while time.time() < t:
+def _wait_ready(p: Path, proc: subprocess.Popen, timeout: float | None = 120, log: Path | None = None) -> None:
+    t = None if timeout is None else time.time() + timeout
+    while t is None or time.time() < t:
         if p.exists():
             return
         if proc.poll() is not None:
@@ -374,15 +374,15 @@ def agent_env(environ) -> dict[str, str]:
 
 
 def _wait_agent(
-    agent: subprocess.Popen, timeout: float, stop_file: Path | None, turn_cap: Any = None
+    agent: subprocess.Popen, timeout: float | None, stop_file: Path | None, turn_cap: Any = None
 ) -> tuple[int | None, bool]:
     """(return code, timed out). Waits for the agent; stops it at the timeout, or as soon as its model gateway writes
     `stop_file` (the trial's spend cap is reached), or when its Codex reaches the trial's turn cap (`turn_cap`,
     harnesses/turncap.py: the whole agent, or only the Codex under a driver, which goes on)."""
-    deadline = time.time() + timeout
+    deadline = None if timeout is None else time.time() + timeout
     while True:
         try:
-            return agent.wait(timeout=max(0.0, min(1.0, deadline - time.time()))), False
+            return agent.wait(timeout=1.0 if deadline is None else max(0.0, min(1.0, deadline - time.time()))), False
         except subprocess.TimeoutExpired:
             if stop_file is not None and stop_file.exists():
                 _kill_group(agent)
@@ -390,7 +390,7 @@ def _wait_agent(
             if turn_cap is not None and turn_cap.poll(agent.pid):
                 _kill_group(agent)
                 return agent.returncode, False
-            if time.time() >= deadline:
+            if deadline is not None and time.time() >= deadline:
                 _kill_group(agent)
                 return None, True
 
@@ -617,7 +617,14 @@ def run_trial(
     tdir = job_dir / trial_name
     for sub in ("agent", "episode", "verifier", "artifacts"):
         (tdir / sub).mkdir(parents=True, exist_ok=True)
-    timeout = float(timeout or max(task.agent_timeout_s, harnesses.MIN_TIMEOUT_S.get(harness, 0.0)))
+    if timeout is None:
+        timeout = task.agent_timeout_s
+        if timeout is not None:
+            timeout = max(timeout, harnesses.MIN_TIMEOUT_S.get(harness, 0.0))
+    if timeout is not None:
+        timeout = float(timeout)
+        if timeout <= 0:
+            raise ValueError("timeout must be positive, or task agent.timeout_sec must be null")
     # the agent turn cap: --max-turns, else the task's agent.max_turns, else the harness's own (None)
     max_turns = int(max_turns) if max_turns is not None else task.agent_max_turns
     if max_turns is not None and max_turns < 1:
@@ -679,7 +686,7 @@ def run_trial(
         "--ready-file",
         str(ready),
         "--max-wall-s",
-        str(timeout + 60),
+        "none" if timeout is None else str(timeout + 60),
     ]
     if seed is not None:
         server_cmd += ["--seed", str(seed)]
@@ -709,7 +716,10 @@ def run_trial(
     interrupted = False
     try:
         _wait_ready(
-            ready, server, timeout=float(task.spec.get("ready_timeout_s", 300)), log=tdir / "episode" / "server.log"
+            ready,
+            server,
+            timeout=None if timeout is None else float(task.spec.get("ready_timeout_s", 300)),
+            log=tdir / "episode" / "server.log",
         )
         if not unlock_token:  # `robo` falls back to this file; a locked episode's harness gets the path otherwise
             (ws / ".robouse" / "socket").write_text(sock)
@@ -829,6 +839,8 @@ def run_trial(
         # a real arm's server leaves the arm before it exits (parks it slowly after a normal end; after a stop it holds
         # and may ask the operator first): give it the operator's time and the park's
         wait_s = 5.0 if interrupted or INTERRUPTED.is_set() else 60.0
+        if timeout is None and not (interrupted or INTERRUPTED.is_set()):
+            wait_s = None  # explicit unbounded execution also permits recording finalization
         if task.spec.get("backend") == "real":
             from ..backends.real.backend import real_config
 

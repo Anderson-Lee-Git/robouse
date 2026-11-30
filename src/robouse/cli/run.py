@@ -6,6 +6,7 @@ import argparse
 import gc
 import importlib.util
 import json
+import math
 import os
 import sys
 import traceback
@@ -96,6 +97,15 @@ def _trial_opts(p: argparse.ArgumentParser, many: bool) -> None:
     _engine_opts(p)
 
 
+def _wall_seconds(value: str) -> float | None:
+    if value.lower() == "none":
+        return None
+    seconds = float(value)
+    if seconds <= 0 or not math.isfinite(seconds):
+        raise argparse.ArgumentTypeError("wall-clock limit must be positive seconds or 'none'")
+    return seconds
+
+
 def register(sub: argparse._SubParsersAction) -> None:
     s = sub.add_parser("serve")  # the episode server `run` starts; not listed
     s.add_argument("--task", required=True, help="task folder or bundled task id")
@@ -103,7 +113,12 @@ def register(sub: argparse._SubParsersAction) -> None:
     s.add_argument("--socket", required=True, help="Unix socket path to listen on")
     s.add_argument("--workspace", help="agent workspace (camera images are saved in its observations/)")
     s.add_argument("--seed", type=_seed, help="override the task's seed")
-    s.add_argument("--max-wall-s", type=float, default=1800, help="wall-clock budget in seconds (default 1800)")
+    s.add_argument(
+        "--max-wall-s",
+        type=_wall_seconds,
+        default=1800,
+        help="wall-clock budget in seconds, or 'none' for no cutoff (default 1800)",
+    )
     s.add_argument("--record-size", metavar="WxH", help=RECORD_SIZE_HELP)
     s.add_argument("--ready-file", help="file created once the server is listening")
     s.add_argument(

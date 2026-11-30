@@ -109,7 +109,13 @@ class Keyframes:
             x += i.width
         name = f"frames/k{self.n:03d}-{label}.png"
         sheet.save(self.d / name)
-        row = {"k": self.n, "after": label, "file": name, "steps_used": res.get("steps_used"), "state": res.get("state")}
+        row = {
+            "k": self.n,
+            "after": label,
+            "file": name,
+            "steps_used": res.get("steps_used"),
+            "state": res.get("state"),
+        }
         self.log.write(json.dumps(row) + "\n")
         self.log.flush()
         self.n += 1
@@ -142,7 +148,8 @@ def cmd_run(a: argparse.Namespace) -> int:
     api = programs.Api(send, info, on_call=on_call, after_motion=lambda name: keys.save(name))
     t0 = time.time()
     old = signal.signal(signal.SIGALRM, _alarm)
-    signal.setitimer(signal.ITIMER_REAL, float(a.timeout))
+    if a.timeout is not None:
+        signal.setitimer(signal.ITIMER_REAL, float(a.timeout))
     try:
         ex = programs.execute(source + CALL, api)
     except Timeout:
@@ -234,7 +241,12 @@ def main() -> int:
     r.add_argument("file", nargs="?", default="solution/solve.py")
     r.add_argument("--keyframes", type=int, default=24, help="keyframes after motion calls (reset and end are extra)")
     r.add_argument("--label", default="")
-    r.add_argument("--timeout", type=float, default=1800.0, help="seconds before the program is stopped")
+    r.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="optional explicit timeout in seconds; no wall-clock cutoff by default",
+    )
     sub.add_parser("look", help="a fresh reset: both views and the robot's state")
     s = sub.add_parser("submit", help="submit a program; the last submission is scored")
     s.add_argument("file", nargs="?", default="solution/solve.py")
@@ -242,7 +254,9 @@ def main() -> int:
     g.add_argument("reason")
     sub.add_parser("status", help="runs used and left, submissions")
     a = p.parse_args()
-    return {"run": cmd_run, "look": cmd_look, "submit": cmd_submit, "give-up": cmd_give_up, "status": cmd_status}[a.cmd](a)
+    return {"run": cmd_run, "look": cmd_look, "submit": cmd_submit, "give-up": cmd_give_up, "status": cmd_status}[
+        a.cmd
+    ](a)
 
 
 if __name__ == "__main__":

@@ -111,8 +111,15 @@ def practice(cfg: dict, scored_socket: str | None) -> tuple[int | None, bool]:
     """Run the agent until it exits or the practice deadline passes: (its exit code, whether it was stopped)."""
     global AGENT
     env = {k: v for k, v in os.environ.items() if k not in ("ROBOUSE_SOCKET", "ROBO_SOCKET")}
-    deadline = float(cfg["practice_deadline"])
-    say(f"practice: {' '.join(cfg['agent_cmd'][:1])} until {time.strftime('%H:%M:%S', time.localtime(deadline))}")
+    deadline = cfg["practice_deadline"]
+    if deadline is not None:
+        deadline = float(deadline)
+    ending = (
+        "without a wall-clock cutoff"
+        if deadline is None
+        else (f"until {time.strftime('%H:%M:%S', time.localtime(deadline))}")
+    )
+    say(f"practice: {' '.join(cfg['agent_cmd'][:1])} {ending}")
     cmd, prompt = prompt_to_stdin(cfg["agent_cmd"])
     stdin = subprocess.DEVNULL if prompt is None else subprocess.PIPE
     proc = subprocess.Popen(cmd, cwd=WORKSPACE, env=env, stdin=stdin, start_new_session=True)
@@ -129,7 +136,7 @@ def practice(cfg: dict, scored_socket: str | None) -> tuple[int | None, bool]:
                 pass
     stopped = False
     try:
-        rc = proc.wait(timeout=max(1.0, deadline - time.time()))
+        rc = proc.wait(timeout=None if deadline is None else max(1.0, deadline - time.time()))
     except subprocess.TimeoutExpired:
         say("practice deadline reached: stopping the agent")
         stopped = True
