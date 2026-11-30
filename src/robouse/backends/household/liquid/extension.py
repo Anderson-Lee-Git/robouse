@@ -218,6 +218,7 @@ class Extension:
             mat.particle_radius,
             cfg.max_contacts,
             cfg.contact_tolerance_m,
+            cfg.floor_friction,
         )
         key = self._key(bms, particles)
         f = _FLUID["fluid"]

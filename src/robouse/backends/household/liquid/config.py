@@ -72,6 +72,20 @@ a wall of tiled boxes and enters a neighbouring tile's shell). With a tolerance,
 -contact_tolerance_m counts as tangent. Penetration still cannot exceed SOLID_TOLERANCE_M unnoticed (validate raises),
 and an unresolved step still raises. A package without the key runs bit-identically to a robouse without it; a
 robouse without it refuses the key as an unknown domain field.
+
+Optional `domain.floor_friction` (any contract; absent = 0 = no floor friction, the behaviour before the option) is a
+dimensionless Coulomb coefficient in (0, MAX_FLOOR_FRICTION] for free liquid touching the floor box. After each SPH
+step's static contacts (StaticDomain.resolve), a particle whose centre is above the floor's footprint and within
+FLOOR_CONTACT_BAND radii of its top loses floor_friction * g * dt of its speed along the floor, never reversing it;
+its normal velocity is unchanged. dt is the step's duration, recovered from its fastest particle (the native
+integrators move every particle by dt * v), so the backends' solver sources are unchanged. The static domain is
+otherwise frictionless: a lone particle (a stray drop, with no neighbours to give it viscosity) keeps its speed on
+the floor and slides across the room, out of an open side. A real drop of a few microlitres on tile or sealed
+concrete is held by contact line pinning (contact angle hysteresis): it does not run on a level floor, and on a
+tilted one it starts only past its sliding angle, commonly some tens of degrees for small water drops on ceramic
+or concrete, so the retention force is a sizeable fraction of its weight (m g sin 30 deg = 0.5 m g). A coefficient
+of 0.5 stops a drop moving at 1 m/s within v^2 / (2 mu g) = 0.1 m. A package without the key runs bit-identically to
+a robouse without it (the friction is skipped); a robouse without it refuses the key as an unknown domain field.
 """
 
 from __future__ import annotations
@@ -94,6 +108,8 @@ MAX_THREADS = 64
 DEFAULT_MAX_CONTACTS = 4  # sequential static contacts per particle and SPH step (domain.max_contacts absent)
 MAX_MAX_CONTACTS = 16
 MAX_CONTACT_TOLERANCE_M = 1e-6  # upper bound of the opt-in domain.contact_tolerance_m (static shell contact)
+MAX_FLOOR_FRICTION = 2.0  # upper bound of the opt-in domain.floor_friction (Coulomb coefficient)
+FLOOR_CONTACT_BAND = 1.1  # a particle centre within this many radii of the floor top touches the floor
 _NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\-/]{0,127}")
 _FILE = re.compile(r"liquid/[A-Za-z0-9_.\-]{1,96}\.npy")
 
@@ -264,6 +280,7 @@ class LiquidConfig:
     initial_state: InitialState | None
     max_contacts: int = DEFAULT_MAX_CONTACTS  # opt-in domain.max_contacts; absent = 4
     contact_tolerance_m: float = 0.0  # opt-in domain.contact_tolerance_m; 0 is the exact shell contact test
+    floor_friction: float = 0.0  # opt-in domain.floor_friction; 0 is no floor friction (step skipped)
 
     @property
     def device(self) -> str:
@@ -366,7 +383,12 @@ def parse(d) -> LiquidConfig:
     if solver.dt_min > solver.dt_max:
         _fail("solver.dt_min_s must not exceed solver.dt_max_s")
 
-    dom = _obj(d["domain"], "domain", {"static_box_geoms", "floor_geom"}, {"max_contacts", "contact_tolerance_m"})
+    dom = _obj(
+        d["domain"],
+        "domain",
+        {"static_box_geoms", "floor_geom"},
+        {"max_contacts", "contact_tolerance_m", "floor_friction"},
+    )
     boxes = _names(dom["static_box_geoms"], "domain.static_box_geoms")
     floor = _name(dom["floor_geom"], "domain.floor_geom")
     if floor not in boxes:
@@ -379,6 +401,9 @@ def parse(d) -> LiquidConfig:
         contact_tolerance = _num(
             dom["contact_tolerance_m"], "domain.contact_tolerance_m", 0, MAX_CONTACT_TOLERANCE_M, lo_open=True
         )
+    floor_friction = 0.0
+    if "floor_friction" in dom:
+        floor_friction = _num(dom["floor_friction"], "domain.floor_friction", 0, MAX_FLOOR_FRICTION, lo_open=True)
 
     if not isinstance(d["containers"], list):
         _fail("containers must be a list")
@@ -532,6 +557,7 @@ def parse(d) -> LiquidConfig:
         floor_geom=floor,
         max_contacts=max_contacts,
         contact_tolerance_m=contact_tolerance,
+        floor_friction=floor_friction,
         containers=tuple(containers),
         boundaries=tuple(boundaries),
         surface=surface,

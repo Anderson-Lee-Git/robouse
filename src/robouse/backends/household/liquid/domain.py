@@ -13,7 +13,13 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .config import DEFAULT_MAX_CONTACTS, MAX_CONTACT_TOLERANCE_M, MAX_MAX_CONTACTS
+from .config import (
+    DEFAULT_MAX_CONTACTS,
+    FLOOR_CONTACT_BAND,
+    MAX_CONTACT_TOLERANCE_M,
+    MAX_FLOOR_FRICTION,
+    MAX_MAX_CONTACTS,
+)
 
 SOLID_TOLERANCE_M = 2e-6  # a free particle centre deeper than this inside a static box is invalid
 CONTACT_OFFSET_M = 1e-6  # outward offset of a resolved contact (float32 world positions)
@@ -96,6 +102,7 @@ class StaticDomain:
         floor_name: str,
         max_contacts: int = DEFAULT_MAX_CONTACTS,
         contact_tolerance: float = 0.0,
+        floor_friction: float = 0.0,
     ):
         self.boxes = list(boxes)
         self.radius = float(radius)
@@ -107,6 +114,9 @@ class StaticDomain:
         self.contact_tolerance = float(contact_tolerance)
         if not 0.0 <= self.contact_tolerance <= MAX_CONTACT_TOLERANCE_M:
             raise ValueError(f"a liquid domain contact tolerance must be in [0, {MAX_CONTACT_TOLERANCE_M}] m")
+        self.floor_friction = float(floor_friction)
+        if not 0.0 <= self.floor_friction <= MAX_FLOOR_FRICTION:
+            raise ValueError(f"a liquid domain floor friction must be in [0, {MAX_FLOOR_FRICTION}]")
         self.contacts: dict[str, int] = {}
         if not self.boxes or not np.isfinite(radius) or radius <= 0:
             raise ValueError("a liquid domain needs static boxes and a positive radius")
@@ -142,9 +152,52 @@ class StaticDomain:
         if np.any(local[:, 2] < f.half[2] - SOLID_TOLERANCE_M):
             raise LiquidValidityError("free liquid passed below the floor")
 
+    def apply_floor_friction(self, x, v, dt: float, g: float = 9.81):
+        """Velocities after one step of Coulomb floor friction (opt-in floor_friction > 0): a particle centred above
+        the floor's footprint and within FLOOR_CONTACT_BAND radii of its top loses floor_friction * g * dt of its
+        speed along the floor, never reversing it; its normal velocity is unchanged. Callers skip it when 0."""
+        x = np.asarray(x, float)
+        v = np.asarray(v, float).copy()
+        if not len(x) or self.floor_friction <= 0.0:
+            return v
+        f = self.floor
+        local = (x - f.centre) @ f.rotation
+        on = np.all(np.abs(local[:, :2]) <= f.half[:2], axis=1) & (
+            local[:, 2] - f.half[2] <= FLOOR_CONTACT_BAND * self.radius
+        )
+        if not on.any():
+            return v
+        n = f.rotation[:, 2]
+        vt = v[on] - np.outer(v[on] @ n, n)
+        speed = np.linalg.norm(vt, axis=1)
+        keep = np.where(speed > 0, np.maximum(speed - self.floor_friction * g * dt, 0.0) / np.maximum(speed, 1e-300), 0)
+        v[on] -= (1.0 - keep)[:, None] * vt
+        return v
+
+    @staticmethod
+    def step_time(start, end, velocity) -> float:
+        """The SPH step's duration, from its fastest particle: the native integrators move every particle by
+        dt * v_new (x += dt v after the velocity update), so dt = (end - start) . v / |v|^2. 0 when nothing moves."""
+        velocity = np.asarray(velocity, float)
+        if not len(velocity):
+            return 0.0
+        speed2 = np.einsum("ij,ij->i", velocity, velocity)
+        k = int(np.argmax(speed2))
+        if speed2[k] <= 0.0:
+            return 0.0
+        d = np.asarray(end, float)[k] - np.asarray(start, float)[k]
+        return max(float(d @ velocity[k]) / float(speed2[k]), 0.0)
+
     def resolve(self, start, end, velocity):
         """Continuous contact of the motion start -> end with every box (up to max_contacts sequential contacts per
-        step, four by default; a step still in contact after them raises)."""
+        step, four by default; a step still in contact after them raises), then the opt-in floor friction over the
+        step's duration (skipped when floor_friction is 0, the default)."""
+        x, v = self._resolve_contacts(start, end, velocity)
+        if self.floor_friction:
+            v = self.apply_floor_friction(x, v, self.step_time(start, end, velocity))
+        return x, v
+
+    def _resolve_contacts(self, start, end, velocity):
         start = np.asarray(start, float).copy()
         end = np.asarray(end, float).copy()
         velocity = np.asarray(velocity, float).copy()
@@ -195,6 +248,7 @@ def make_domain(
     radius: float,
     max_contacts: int = DEFAULT_MAX_CONTACTS,
     contact_tolerance: float = 0.0,
+    floor_friction: float = 0.0,
 ) -> StaticDomain:
     """The domain of the named compiled collision boxes, which must not move (no joint above them)."""
     import mujoco
@@ -214,4 +268,4 @@ def make_domain(
         boxes.append(
             SolidBox(name, np.array(data.geom_xpos[gid]), np.array(data.geom_xmat[gid]), np.array(model.geom_size[gid]))
         )
-    return StaticDomain(boxes, radius, floor, max_contacts, contact_tolerance)
+    return StaticDomain(boxes, radius, floor, max_contacts, contact_tolerance, floor_friction)
