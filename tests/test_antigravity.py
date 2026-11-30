@@ -68,6 +68,8 @@ def hook(event, payload):
     out = subprocess.run(cmd, shell=True, input=json.dumps(payload), capture_output=True, text=True).stdout
     return json.loads(out or "{}")
 def emit(ev):
+    # as agy 1.5 writes them: the event's fields in an object under its type
+    ev = {"event": ev["event"], ev["event"]: {k: v for k, v in ev.items() if k != "event"}}
     sys.stdout.write("\x1b[2K\r" + json.dumps(ev) + "\r\n")
     sys.stdout.flush()
 emit({"event": "init", "cwd": os.getcwd(), "tools": [], "permission_mode": "always-proceed",
@@ -275,10 +277,10 @@ def test_the_sandbox_and_agent_environment_never_hold_the_login(agy_env, monkeyp
 # ---- hooks and the turn cap -----------------------------------------------------------------------------------------
 
 
-def _hook(home: Path, event: str, payload: dict, cap: int = 3) -> dict:
+def _hook(home: Path, event: str, payload: dict, cap: int = 3, agy_home: Path | None = None) -> dict:
     hook, log = home / "hook.py", home / agy.HOOK_LOG
     hook.write_text(agy.HOOK_SOURCE)
-    cmd = agy.hooks_json(hook, cap, log)["robouse"][event][0]
+    cmd = agy.hooks_json(hook, cap, log, agy_home)["robouse"][event][0]
     cmd = cmd["hooks"][0]["command"] if "hooks" in cmd else cmd["command"]
     out = subprocess.run(cmd, shell=True, input=json.dumps(payload), capture_output=True, text=True, check=True)
     return json.loads(out.stdout)
@@ -302,6 +304,59 @@ def test_hooks_allow_only_the_shell_and_file_tools_and_stop_at_the_cap(tmp_path)
     rec = tc.record()
     assert rec["max_turns"] == 3 and rec["reached"] and rec["model_requests_started"] == 4
     assert len(rec["denied_tools"]) == 6
+    assert _hook(tmp_path, "PreToolUse", {"toolCall": {"name": "read_file", "args": {"Path": "a.png"}}}) == {
+        "decision": "allow"
+    }
+
+
+def test_the_agent_can_view_files_and_images_but_never_reach_the_login(tmp_path) -> None:
+    """read_file (agy 1.5.20's file and image viewer) is allowed; run_command may not leave agy's terminal sandbox, which
+    hides the agy home's .gemini folder from the agent's commands; the file and search tools, which agy runs outside that
+    sandbox, may not reach the agy home, through a symbolic link or /proc either."""
+    assert agy.SETTINGS["enableTerminalSandbox"] is True
+    ws = tmp_path / "ws"
+    home = ws / ".robouse" / "agy-home"
+    token = _login(home, TOKEN) / agy.TOKEN
+    (ws / "observations").mkdir()
+    (ws / "observations" / "obs_001_camera_1.png").write_bytes(b"png")
+    (ws / "link").symlink_to(token)
+    (ws / "dirlink").symlink_to(home)
+
+    def decide(name: str, args: dict) -> dict:
+        payload = {"toolCall": {"name": name, "args": args}, "cwd": str(ws)}
+        return _hook(tmp_path, "PreToolUse", payload, agy_home=home)
+
+    allowed = [
+        ("read_file", {"Path": str(ws / "observations" / "obs_001_camera_1.png")}),
+        ("read_file", {"Path": "observations/obs_001_camera_1.png"}),
+        ("view_file", {"AbsolutePath": str(ws / "observations" / "obs_001_camera_1.png")}),
+        ("list_dir", {"DirectoryPath": str(ws)}),
+        ("grep_search", {"SearchPath": str(ws / "observations"), "Query": "x"}),
+        ("run_command", {"CommandLine": f"cat {token}", "BypassSandbox": False}),  # the terminal sandbox hides it
+    ]
+    for name, args in allowed:
+        assert decide(name, args) == {"decision": "allow"}, (name, args)
+    denied = [
+        ("run_command", {"CommandLine": "robo info", "BypassSandbox": True}),
+        ("read_file", {"Path": str(token)}),
+        ("read_file", {"Path": ".robouse/agy-home/.gemini/antigravity-cli/antigravity-oauth-token"}),
+        ("view_file", {"AbsolutePath": str(home / agy.SCOPE)}),
+        ("read_file", {"Path": str(ws / "link")}),
+        ("read_file", {"Path": str(ws / "dirlink" / agy.TOKEN)}),
+        ("read_file", {"Path": f"/proc/self/root{token}"}),
+        ("list_dir", {"DirectoryPath": str(home / ".gemini")}),
+        ("grep_search", {"SearchPath": str(ws), "Query": "access_token"}),
+        ("grep_search", {"Query": "access_token"}),  # the working folder
+        ("find_by_name", {"SearchDirectory": str(ws / ".robouse"), "Pattern": "*token*"}),
+        ("write_to_file", {"TargetFile": str(token), "CodeContent": "x"}),
+    ]
+    for name, args in denied:
+        out = decide(name, args)
+        assert out["decision"] == "deny", (name, args)
+        assert SECRET not in json.dumps(out)
+    assert "BypassSandbox" in decide(*denied[0])["reason"]
+    hint = _hook(tmp_path, "PreToolUse", {"toolCall": {"name": "invoke_subagent"}})["reason"]
+    assert "read_file" in hint and "run_command" in hint
 
 
 def test_the_stream_backs_up_hooks_that_never_fire(tmp_path) -> None:
@@ -390,6 +445,12 @@ def test_an_agy_error_result_is_a_harness_failure(tmp_path) -> None:
     assert _harness_error(tmp_path, "antigravity-cli", 0, episode) is None
     _write(tmp_path / "agent" / "stdout.jsonl", [init, ok, error])  # a second result line is not trusted
     assert _harness_error(tmp_path, "antigravity-cli", 0, episode) is None
+    # agy 1.5 writes each event's fields under its type
+    nested = {"event": "result", "result": {"status": "ERROR", "error": {"message": "quota exhausted for this plan"}}}
+    _write(tmp_path / "agent" / "stdout.jsonl", [{"event": "init", "init": {"model": "m"}}, nested])
+    assert "quota exhausted" in _harness_error(tmp_path, "antigravity-cli", 0, episode)
+    _write(tmp_path / "agent" / "stdout.jsonl", [{"event": "init", "init": {}}, {"event": "result", "result": ok}])
+    assert _harness_error(tmp_path, "antigravity-cli", 0, episode) is None
 
 
 def test_agy_stream_json_becomes_a_trajectory(tmp_path) -> None:
@@ -463,7 +524,121 @@ def test_agy_stream_json_becomes_a_trajectory(tmp_path) -> None:
     assert (a["epoch_start"], a["epoch_end"]) == (3.0, 4.0)
     assert (b["name"], b["output"], b["is_error"]) == ("view_file", "no such file", True)
     fm = atif._agy_final(meta)
-    assert fm["total_prompt_tokens"] == 50 and fm["total_completion_tokens"] == 10 and fm["total_cached_tokens"] == 20
+    assert fm["total_prompt_tokens"] == 70 and fm["total_completion_tokens"] == 10 and fm["total_cached_tokens"] == 20
+
+
+FIXTURE = ROOT / "tests" / "fixtures" / "agy"
+
+
+def _agy_trial(tmp_path: Path, extra: list[dict] | None = None) -> Path:
+    """A trial folder holding the fixture: a trimmed copy of a real agy 1.5.20 run (gemini-4-neon, Text: it looked,
+    then sent `robo done` with a plan), its episode trace and result."""
+    (tmp_path / "agent").mkdir()
+    (tmp_path / "episode").mkdir()
+    text = (FIXTURE / "stdout.jsonl").read_text()
+    text += "".join(json.dumps(r) + "\n" for r in extra or [])
+    (tmp_path / "agent" / "stdout.jsonl").write_text(text)
+    (tmp_path / "episode" / "trace.jsonl").write_text((FIXTURE / "trace.jsonl").read_text())
+    (tmp_path / "episode" / "result.json").write_text(
+        json.dumps({"outcome": "done", "success": False, "wall_time_s": 301.24, "requests": 3})
+    )
+    (tmp_path / "config.json").write_text(json.dumps({"harness": "antigravity-cli", "model": "gemini-4-neon"}))
+    return tmp_path
+
+
+def test_the_agy_fixture_holds_no_login_paths_or_accounts() -> None:
+    import re
+
+    for f in FIXTURE.iterdir():
+        text = f.read_text()
+        assert not re.search(r"[\w.+-]+@[\w-]+\.[\w.]+", text), f  # no email address
+        for bad in ("ya29.", "1//", "eyJ", "access_token", "refresh_token", "id_token", "/home/", "/scratch/"):
+            assert bad not in text, (f, bad)
+
+
+def test_a_real_agy_stream_becomes_a_whole_trajectory(tmp_path) -> None:
+    """Every model request, tool call (with its arguments, output or error), subagent call and the final answer of a
+    real agy stream, with the robo requests placed in the run_command calls that sent them."""
+    from robouse.runner import atif
+
+    rows = [json.loads(line) for line in (FIXTURE / "stdout.jsonl").read_text().splitlines()]
+    ups = [r["step_update"] for r in rows if r["event"] == "step_update"]
+    answers = {u["step_index"] for u in ups if u["step_type"] == "agent_response"}
+    tools = {u["step_index"] for u in ups if u["step_type"] in ("tool", "subagent")}
+    # unknown events and step types are kept, not dropped
+    extra = [
+        {"event": "heartbeat", "heartbeat": {"n": 1}},
+        {"event": "step_update", "step_update": {"step_index": 99, "step_type": "checkpoint", "state": "DONE"}},
+    ]
+    traj, index = atif.build(_agy_trial(tmp_path, extra), "antigravity-cli")
+    steps = traj["steps"]
+    agent = [s for s in steps if s["source"] == "agent"]
+    calls = [
+        (c, r)
+        for s in agent
+        for c, r in zip(s.get("tool_calls", []), s.get("observation", {}).get("results", []), strict=True)
+    ]
+    assert steps[0]["source"] == "user" and len(agent) == len(answers) and len(calls) == len(tools)
+    assert all("metrics" in s for s in agent)  # each model request's own usage
+    by_name: dict[str, list] = {}
+    for c, r in calls:
+        by_name.setdefault(c["function_name"], []).append((c, r))
+    assert sorted(by_name) == ["invoke_subagent", "read_file", "run_command"]
+    first, _ = by_name["run_command"][0]
+    assert first["arguments"] == {"CommandLine": "robo info && robo observe"}
+    # the hook's denials of read_file (agy 1.5.20's name for its file viewer) are errors with their message
+    for c, r in by_name["read_file"]:
+        assert r["extra"]["is_error"] and "denied by pre-tool hook" in r["content"]
+        assert c["arguments"]["Path"].endswith(".png")
+    sub, res = by_name["invoke_subagent"][0]
+    assert sub["arguments"]["subagents"][0]["role"] and res["extra"]["is_error"]
+    # the robo requests are in the calls that sent them: info and observe, then done
+    sent = [(c["arguments"]["CommandLine"][:9], r["extra"].get("robo_requests")) for c, r in by_name["run_command"]]
+    assert [x for x in sent if x[1]] == [("robo info", 2), ("robo done", 1)]
+    assert "not matched" not in steps[-1]["message"] and "could not be matched" not in traj["notes"]
+    done = by_name["run_command"][-1][1]
+    assert done["extra"]["arguments_truncated"] is True  # agy cuts long parameters in its stream
+    assert agent[-1]["message"].startswith("I have observed") and not agent[-1].get("tool_calls")
+    kept = [s["message"] for s in steps if s["source"] == "system"]
+    assert any("heartbeat" in m for m in kept) and any("checkpoint" in m for m in kept)
+    fm = traj["final_metrics"]
+    assert fm["total_prompt_tokens"] == 73737 + 626500 and fm["total_completion_tokens"] == 24733 + 10015
+    assert len(index["steps"]) == len(steps)
+
+
+def test_images_the_agent_views_are_in_its_trajectory(tmp_path) -> None:
+    """read_file on a camera image links the trial's copy of it, as for Claude Code; an image the agent made itself is
+    named, since agy streams no output for it."""
+    from robouse.runner import atif
+
+    def up(i: int, kind: str, **kw) -> dict:
+        return {"event": "step_update", "step_update": {"step_index": i, "step_type": kind, "state": "DONE", **kw}}
+
+    def read(i: int, path: str) -> dict:
+        return up(i, "tool", tool_name="read_file", tool_info={"name": "read_file", "parameters": {"Path": path}})
+
+    ws = "/tmp/ws-X/robouse-ws-agy"
+    rows = [
+        up(0, "user_input"),
+        up(1, "agent_response", text_delta="Looking."),
+        read(2, f"{ws}/observations/obs_001_camera_1.png"),
+        read(3, "/tmp/crop.png"),
+        up(4, "agent_response", text_delta="A bowl."),
+    ]
+    (tmp_path / "agent").mkdir()
+    (tmp_path / "agent" / "stdout.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    (tmp_path / "artifacts" / "observations").mkdir(parents=True)
+    (tmp_path / "artifacts" / "observations" / "obs_001_camera_1.png").write_bytes(b"png")
+    traj, _ = atif.build(tmp_path, "antigravity-cli")
+    looked = next(s for s in traj["steps"] if s.get("tool_calls"))
+    obs, crop = looked["observation"]["results"]
+    assert obs["content"] == [
+        {
+            "type": "image",
+            "source": {"media_type": "image/png", "path": "../artifacts/observations/obs_001_camera_1.png"},
+        }
+    ]
+    assert "/tmp/crop.png" in crop["content"] and "not kept" in crop["content"]
 
 
 # ---- whole trials ---------------------------------------------------------------------------------------------------

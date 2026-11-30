@@ -19,17 +19,24 @@ runs the same check by hand.
 
 Isolation: everything agy reads or writes is per trial, inside the workspace's `.robouse/agy-home/` (HOME and the XDG
 folders): a private copy of the two login files (0600), and the trial's own
-  - settings (`SETTINGS`): no API-key provider, no AI credits, no agy terminal sandbox (the runner's sandbox wraps agy
-    whole), every tool call approved, no tips, surveys, notifications, slash commands or prompt history, and web, browser
-    and MCP actions denied;
+  - settings (`SETTINGS`): no API-key provider, no AI credits, agy's own terminal sandbox around the agent's commands
+    (inside the runner's sandbox, which wraps agy whole), every tool call approved, no tips, surveys, notifications,
+    slash commands or prompt history, and web, browser and MCP actions denied;
   - config (`CONFIG`): no plugins (the default swarm plugin off) and no MCP servers;
   - hooks (`hooks_json`): PreToolUse allows only the shell, task, file and search tools (`TOOLS`) and denies the rest
     (web search and fetch, subagents, scheduling, messaging, questions, permissions, image generation, browser and MCP
-    tools); PreInvocation enforces the trial's turn cap.
+    tools), a command that asks to bypass the terminal sandbox, and a file or search tool aimed at the agy home;
+    PreInvocation enforces the trial's turn cap.
 The settings, config, hooks and their scripts, and the workspace's own (empty) .agents and .gemini folders, are
 read-only to the agent (Launch.read_only); the designated home's .gemini and .config/antigravity are denied
-(Launch.deny), as ~/.gemini and ~/.config/antigravity are (runner/sandbox.py). As with Codex's auth.json, the
-trial's own copy of the login is readable by agy's shell tool, and the workspace is removed when the trial ends.
+(Launch.deny), as ~/.gemini and ~/.config/antigravity are (runner/sandbox.py).
+
+The trial's own copy of the login: agy itself must read it, the agent must not. The commands the agent runs
+(run_command) run in agy's terminal sandbox, which hides the agy home's .gemini folder from them (agy's sandbox nests in
+the runner's bubblewrap); PreToolUse refuses run_command with BypassSandbox, which agy would otherwise run outside it, and
+refuses agy's own file and search tools (which agy runs itself, outside that sandbox) any path inside the agy home,
+following symbolic links. What remains: a link the agent swaps between the hook's check and agy's read. The workspace,
+the copy with it, is removed when the trial ends.
 
 Turn cap: agy has no --max-turns. The PreInvocation hook stops agy before model request N+1 (agy's `invocationNum`,
 0-indexed, reaches the cap) with an error step naming `CAP_MARKER`; the runner watches the hook's log (`AgyTurnCap`)
@@ -67,10 +74,13 @@ SCOPE = Path(".config") / "antigravity" / "credential-user-scope"
 API_KEY_VARS = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_API_KEY", "AGY_ADC_AUTH")
 # variable prefixes agy or Google's libraries read that never reach the agent (agent_env strips GEMINI_ and GOOGLE_API_KEY)
 STRIPPED = ("AGY_", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_", "CLOUDSDK_", "DBUS_SESSION_BUS_ADDRESS")
-# the built-in tools agy may run (PreToolUse allows these and denies every other tool)
+# the built-in tools agy may run (PreToolUse allows these and denies every other tool). agy 1.5.20 lists its file viewer
+# as view_file in its init event but gives it to the model, and to the hooks, as read_file: the tool that reads a file
+# and shows an image (a PNG) to the model
 TOOLS = [
     "run_command",
     "manage_task",
+    "read_file",
     "view_file",
     "write_to_file",
     "replace_file_content",
@@ -85,7 +95,9 @@ SETTINGS = {
     "agentMode": "",
     "toolPermission": "always-proceed",
     "artifactReviewPolicy": "always-proceed",
-    "enableTerminalSandbox": False,
+    # agy's own terminal sandbox around run_command: the commands the agent runs cannot see the agy home's .gemini
+    # folder, which holds the trial's copy of the login (PreToolUse refuses BypassSandbox)
+    "enableTerminalSandbox": True,
     "allowNonWorkspaceAccess": False,
     "showTips": False,
     "showFeedbackSurvey": False,
@@ -104,15 +116,31 @@ USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo"
 # The hook program agy runs (stdlib only, `python -I`): `hook.py EVENT CAP LOG`, the event's JSON on stdin, the
 # decision as JSON on stdout. Every call is appended to LOG, which the runner reads (AgyTurnCap).
 HOOK_SOURCE = r'''
-import json, sys, time
+import json, os, sys, time
 event, cap, log = sys.argv[1], int(sys.argv[2]), sys.argv[3]
 TOOLS = set(json.loads(sys.argv[4]))
 MARKER = sys.argv[5]
+SEARCH = {"grep_search", "find_by_name"}
+HOME = os.path.realpath(sys.argv[6]) if len(sys.argv) > 6 and sys.argv[6] else ""
 try:
     msg = json.loads(sys.stdin.read() or "{}")
 except ValueError:
     msg = {}
 out, rec = {}, {"event": event, "t": time.time()}
+def private(args, cwd, search=False):
+    """A path argument in the trial's agy home (its login copy, settings, conversation), or (`search`: a tool that
+    searches a folder's files) a folder holding it. Symbolic links and /proc links are followed."""
+    if not HOME:
+        return False
+    vals = [v for v in (args.values() if isinstance(args, dict) else ()) if isinstance(v, str) and v]
+    paths = [os.path.realpath(os.path.join(cwd or "/", os.path.expanduser(v))) for v in vals
+             if len(v) <= 4096 and "\n" not in v]
+    if search and not any(os.path.isdir(p) for p in paths):
+        paths.append(os.path.realpath(cwd or "/"))  # a search without a folder searches the working folder
+    for p in paths:
+        if p == HOME or p.startswith(HOME + os.sep) or (search and HOME.startswith(p.rstrip(os.sep) + os.sep)):
+            return True
+    return False
 if event == "PreInvocation":
     n = int(msg.get("invocationNum") or 0)
     rec["n"] = n
@@ -121,13 +149,24 @@ if event == "PreInvocation":
         out = {"injectSteps": [{"errorMessage": {"userMessage": f"{MARKER}: {cap} model requests"}}],
                "terminationBehavior": "terminate"}
 elif event == "PreToolUse":
-    name = str((msg.get("toolCall") or {}).get("name") or "")
+    call = msg.get("toolCall") or {}
+    name, args = str(call.get("name") or ""), call.get("args")
     rec["tool"] = name
-    if name in TOOLS:
+    if name not in TOOLS:
+        why = (f"the tool {name} is not available here; use run_command for commands and read_file to read a file or "
+               "look at an image")
+    elif name == "run_command" and isinstance(args, dict) and args.get("BypassSandbox"):
+        why = "commands run in the sandbox here; run it again without BypassSandbox"
+    elif name != "run_command" and private(args, msg.get("cwd"), name in SEARCH):
+        why = ("that path is not available here (it holds .robouse/agy-home); use the files in the workspace, and "
+               "search a folder such as observations/")
+    else:
+        why = None
+    if why is None:
         out = {"decision": "allow"}
     else:
         rec["denied"] = True
-        out = {"decision": "deny", "reason": f"the tool {name} is not available here; use the shell and file tools"}
+        out = {"decision": "deny", "reason": why}
 with open(log, "a") as f:
     f.write(json.dumps(rec) + "\n")
 print(json.dumps(out), flush=True)
@@ -213,6 +252,19 @@ if note:
         sys.exit(124)
 sys.exit(rc if rc >= 0 else 128 - rc)
 '''
+
+
+# ---- the stream ------------------------------------------------------------------------------------------------
+
+
+def flat_event(ev: dict) -> dict:
+    """One stream-json line with its fields at the top level. agy 1.5 writes each event's fields in an object under its
+    type ({"event": "step_update", "step_update": {...}}); a flat line (older builds, stand-ins) is returned as it is."""
+    et = ev.get("event")
+    inner = ev.get(et) if isinstance(et, str) else None
+    if not isinstance(inner, dict):
+        return ev
+    return {**{k: v for k, v in ev.items() if k != et}, **inner}
 
 
 # ---- credentials -------------------------------------------------------------------------------------------------
@@ -430,7 +482,10 @@ class AgyTurnCap:
                 ev = json.loads(line)
             except ValueError:
                 continue
-            if isinstance(ev, dict) and ev.get("event") == "step_update" and ev.get("step_type") == "agent_response":
+            if not isinstance(ev, dict):
+                continue
+            ev = flat_event(ev)
+            if ev.get("event") == "step_update" and ev.get("step_type") == "agent_response":
                 self._seen_steps.add((ev.get("conversation_id"), ev.get("step_index")))
         self.responses = len(self._seen_steps)
 
@@ -462,11 +517,14 @@ class AgyTurnCap:
 # ---- the launch --------------------------------------------------------------------------------------------------
 
 
-def hooks_json(hook: Path, cap: int, log: Path) -> dict:
+def hooks_json(hook: Path, cap: int, log: Path, home: Path | None = None) -> dict:
+    """agy's hooks for a trial; `home`: the trial's agy home, which the file tools may not reach."""
+
     def cmd(event: str) -> str:
         import shlex
 
         args = [sys.executable, "-I", str(hook), event, str(cap), str(log), json.dumps(TOOLS), CAP_MARKER]
+        args.append(str(home) if home is not None else "")
         return " ".join(shlex.quote(a) for a in args)
 
     return {
@@ -533,7 +591,7 @@ def build(model, prompt, workspace: Path, task, env: dict):
     log = home / HOOK_LOG
     log.touch()
     cap = int(turns) if turns else 0
-    hooks = _write(gem / "config" / "hooks.json", json.dumps(hooks_json(hook, cap, log), indent=2))
+    hooks = _write(gem / "config" / "hooks.json", json.dumps(hooks_json(hook, cap, log, home), indent=2))
     # the workspace's own agy customization folders, empty and read-only: the agent cannot add hooks, MCP servers or
     # plugins that agy would load next to the trial's
     custom = [Path(workspace) / ".agents", Path(workspace) / ".gemini"]

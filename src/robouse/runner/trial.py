@@ -508,6 +508,9 @@ def _result_error(harness: str, final: dict) -> str:
     """The error a harness's own final result event reports (_final_result), or "": Claude Code's is_error, Gemini CLI's
     status "error", agy's any status but SUCCESS."""
     if harness == "antigravity-cli":
+        from ..harnesses.antigravity_cli import flat_event
+
+        final = flat_event(final)
         if final.get("status") == "SUCCESS":
             return ""
         err = final.get("error")
