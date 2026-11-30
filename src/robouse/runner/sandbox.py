@@ -5,9 +5,10 @@ In both, an agent cannot read or write:
     robouse's cache moved elsewhere (robot models, textures, instrument files, a walking policy: `config.MOVED_CACHE`)
     and $ROBOUSE_SANDBOX_DENY (`config.sandbox_denied_paths`);
   - credential and task-copy locations in the home folder (`HOME_DENIED`): other programs' logins, the user's own
-    Claude Code, Codex, Gemini CLI and mini-swe-agent settings, ~/.env, and package caches holding copies of the tasks
-    with their reference solutions or simulator sources; also the runner's own $CLAUDE_CONFIG_DIR, $CODEX_HOME and
-    $GEMINI_CLI_HOME/.gemini;
+    Claude Code, Codex, Gemini CLI, Antigravity CLI and mini-swe-agent settings, ~/.env, and package caches holding
+    copies of the tasks with their reference solutions or simulator sources; also the runner's own $CLAUDE_CONFIG_DIR,
+    $CODEX_HOME and $GEMINI_CLI_HOME/.gemini, and the designated Antigravity CLI login ($ROBOUSE_AGY_HOME's .gemini
+    and .config/antigravity);
   - a .env file in any folder above the run folder, the task folder or robouse itself (`dotenv_files`);
   - robouse's cache (simulator virtualenvs and sources, downloaded demonstrations, other trials' harness homes), except
     the agent's own harness home (`own`: its CLAUDE_CONFIG_DIR or CODEX_HOME);
@@ -63,7 +64,8 @@ HOME_DENIED = (
     ".codex",  # Codex's login (auth.json), sessions and memories
     ".config/mini-swe-agent",  # mini-swe-agent's global .env, which may hold provider keys (Linux)
     "Library/Application Support/mini-swe-agent",  # (macOS)
-    ".gemini",  # Gemini CLI's login
+    ".gemini",  # Gemini CLI's login; Antigravity CLI's login, settings, hooks and conversations
+    ".config/antigravity",  # Antigravity CLI's credential scope and plugin secrets
     ".env",  # a home folder's .env: Gemini CLI and other dotenv loaders read keys from it
     ".dreamlabs",  # Dream Labs' credentials file (DreamAPI key)
     ".config/dream-yam-sim",  # Dream's MuJoCo example's saved key
@@ -108,6 +110,10 @@ HOME_VARS = ("CLAUDE_CONFIG_DIR", "CODEX_HOME")
 # Gemini CLI's home root, which holds its config folder: the runner's <GEMINI_CLI_HOME>/.gemini (settings, logins,
 # sessions) is denied as ~/.gemini is. The gemini-cli harness gives the agent its own, inside the workspace
 GEMINI_HOME_VAR = "GEMINI_CLI_HOME"
+# The home folder holding the login the antigravity-cli harness copies into each trial (harnesses/antigravity_cli.py):
+# its agy folders are denied to every agent, whatever its harness
+AGY_HOME_VAR = "ROBOUSE_AGY_HOME"
+AGY_DIRS = (".gemini", ".config/antigravity")
 # hf-libero's task data folders (inside its `libero` package folder), which give a LIBERO task's layout away
 LIBERO_DATA = ("bddl_files", "init_files")
 # When robouse runs from a source checkout: its task folders (every task's reference solution and verifier), run
@@ -135,13 +141,14 @@ def _real(paths: Iterable[str | Path]) -> list[str]:
 
 def home_denied() -> list[str]:
     """HOME_DENIED under this user's home folder (globs expanded), the runner's own Claude Code, Codex and Gemini CLI
-    homes, and robouse's cache."""
+    homes, the designated Antigravity CLI login, and robouse's cache."""
     home = Path.home()
     out: list[str] = []
     for rel in HOME_DENIED:
         out += sorted(glob.glob(str(home / rel))) if any(c in rel for c in "*?[") else [str(home / rel)]
     out += [v for k in HOME_VARS if (v := config.env(k))]
     out += [str(Path(v) / ".gemini")] if (v := config.env(GEMINI_HOME_VAR)) else []
+    out += [str(Path(v).expanduser() / d) for d in AGY_DIRS] if (v := config.env(AGY_HOME_VAR)) else []
     return [*out, str(config.cache_dir())]
 
 

@@ -553,6 +553,108 @@ def _gemini_final(meta: dict) -> dict | None:
 
 
 # ---------------------------------------------------------------------------------------------
+# Antigravity CLI stream-json (`agy -p --output-format stream-json`, each line's type in `event`): init, step_update
+# per step and text delta (conversation_id, step_index, state ACTIVE/DONE, step_type user_input, agent_response, tool
+# or checkpoint, text_delta, tool_info {name, parameters, output, error}, usage), and a final result (status, error,
+# num_turns, usage). The harness's pseudo-terminal driver stamps each event with `robouse_t` (epoch seconds). One
+# agent step per agent_response step, with the tool steps that follow it as its calls.
+
+
+def _parse_agy(events: list[dict], trial: Path) -> tuple[list[dict], dict]:
+    steps: list[dict] = []
+    meta: dict[str, Any] = {"events": len(events), "usage": []}
+    by_step: dict[tuple, dict] = {}  # (conversation, step_index) -> its ATIF step or call
+    cur: dict | None = None  # the latest agent step
+
+    for ev in events:
+        et = ev.get("event")
+        epoch = ev.get("robouse_t") if isinstance(ev.get("robouse_t"), (int, float)) else None
+        if et == "init":
+            meta.update({k: ev.get(k) for k in ("model", "cwd", "permission_mode") if ev.get(k)})
+            continue
+        if et == "result":
+            meta["result"] = {
+                k: ev.get(k)
+                for k in ("status", "error", "usage", "num_turns", "duration_seconds", "finished_reason")
+                if ev.get(k) is not None
+            }
+            if ev.get("status") not in (None, "SUCCESS"):
+                err = ev.get("error")
+                text = (err.get("message") if isinstance(err, dict) else err) or ev.get("finished_reason") or ""
+                steps.append(_step("system", _clip(f"[result: {ev.get('status')}] {text}".strip()), epoch=epoch))
+            continue
+        if et != "step_update":
+            continue
+        key = (ev.get("conversation_id"), ev.get("step_index"))
+        kind = ev.get("step_type")
+        delta = ev.get("text_delta") if isinstance(ev.get("text_delta"), str) else ""
+        done = ev.get("state") == "DONE"
+        if kind == "user_input":
+            st = by_step.get(key)
+            if st is None:
+                st = by_step[key] = _step("user", epoch=epoch)
+                steps.append(st)
+            st["message"] += delta
+        elif kind == "agent_response":
+            st = by_step.get(key)
+            if st is None:
+                st = by_step[key] = cur = _step("agent", epoch=epoch)
+                steps.append(st)
+            st["message"] += delta
+            if done and isinstance(ev.get("usage"), dict):
+                meta["usage"].append(ev["usage"])
+        elif kind == "tool":
+            info = ev.get("tool_info") if isinstance(ev.get("tool_info"), dict) else {}
+            c = by_step.get(key)
+            if c is None:
+                name = str(info.get("name") or ev.get("tool_name") or "tool")
+                args = info.get("parameters") if isinstance(info.get("parameters"), dict) else {}
+                cmd = args.get("CommandLine") if name == "run_command" else None
+                c = by_step[key] = _call(f"step-{key[1]}", name, args, cmd if isinstance(cmd, str) else None)
+                c["epoch_start"] = epoch
+                if cur is None:
+                    cur = _step("agent", epoch=epoch)
+                    steps.append(cur)
+                cur["calls"].append(c)
+            elif isinstance(info.get("parameters"), dict) and not c["args"]:
+                c["args"] = info["parameters"]
+                if c["name"] == "run_command" and isinstance(c["args"].get("CommandLine"), str):
+                    c["command"] = c["args"]["CommandLine"]
+            err = info.get("error") if isinstance(info.get("error"), dict) else None
+            if info.get("output") is not None or err:
+                c["output"] = str(info.get("output") or (err or {}).get("message") or "")
+                c["is_error"] = bool(err)
+            if done:
+                c["epoch_end"] = epoch
+                if c["output"] is None:
+                    c["output"] = ""
+                name = os.path.basename(str(c["args"].get("AbsolutePath") or ""))
+                if c["name"] == "view_file" and name and (trial / "artifacts" / "observations" / name).is_file():
+                    c["image_paths"] = [f"../artifacts/observations/{name}"]
+    for st in steps:
+        if st["source"] in ("agent", "user"):
+            st["message"] = _clip(st["message"], MSG_LIMIT)
+    return steps, meta
+
+
+def _agy_final(meta: dict) -> dict | None:
+    usage = (meta.get("result") or {}).get("usage") or {}
+    if not isinstance(usage, dict) or not usage:
+        return None
+    n = lambda k: int(usage.get(k) or 0)
+    return {
+        "total_prompt_tokens": n("input_tokens"),
+        "total_completion_tokens": n("output_tokens") + n("thinking_tokens"),
+        "total_cached_tokens": n("cache_read_tokens"),
+        "extra": {
+            "output_tokens": n("output_tokens"),
+            "thinking_tokens": n("thinking_tokens"),
+            **{k: meta["result"][k] for k in ("num_turns", "duration_seconds") if k in meta["result"]},
+        },
+    }
+
+
+# ---------------------------------------------------------------------------------------------
 # mini-swe-agent (mini_traj.json, trajectory_format mini-swe-agent-1.x)
 
 
@@ -1571,6 +1673,9 @@ def build(trial: Path, harness: str | None = None) -> tuple[dict, dict]:
             elif harness == "gemini-cli":
                 steps, meta = _parse_gemini(events, trial)
                 fm = _gemini_final(meta)
+            elif harness == "antigravity-cli":
+                steps, meta = _parse_agy(events, trial)
+                fm = _agy_final(meta)
             else:
                 steps, meta = [], {}
             if not events:
@@ -1830,6 +1935,8 @@ def _source_name(trial: Path, harness: str) -> str:
             if harness.startswith("claude-code")
             else "Gemini CLI stream-json"
             if harness == "gemini-cli"
+            else "Antigravity CLI stream-json"
+            if harness == "antigravity-cli"
             else "raw output"
         )
         + ")"
