@@ -54,6 +54,13 @@ on its support by even a few micrometres wakes the liquid on the first substep a
 than RESET_SETTLE_M (translation plus extent x rotation); at the end of the reset its particles are carried rigidly by
 their container's net settling motion and the rest poses are taken there. A larger motion during the reset wakes the
 liquid exactly as `containers` does. After the reset the wake rule is `containers`'s.
+
+Optional `domain.max_contacts` (any contract; absent = 4, the fixed limit before the option) is the number of
+sequential static contacts a particle may resolve in one SPH step, an integer in (4, MAX_MAX_CONTACTS]. A step whose
+motion is still in contact after them raises "unresolved multiple static contacts", as before. A particle in the
+seam of two tiled boxes, sliding between one box's face and the neighbouring box's exposed side face, removes a
+shrinking inward residue on each contact and can need a fifth. A package without the key runs bit-identically to a
+robouse without it; a robouse without it refuses the key as an unknown domain field.
 """
 
 from __future__ import annotations
@@ -73,6 +80,8 @@ GPU_TENSION = ("none", "jeske2023")
 TENSION_METHODS = {"none": 0, "becker2007": 1, "akinci2013": 2, "he2014": 3, "jeske2023": 4}
 SLEEP = ("none", "puddle", "containers", "containers_after_reset")
 MAX_THREADS = 64
+DEFAULT_MAX_CONTACTS = 4  # sequential static contacts per particle and SPH step (domain.max_contacts absent)
+MAX_MAX_CONTACTS = 16
 _NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\-/]{0,127}")
 _FILE = re.compile(r"liquid/[A-Za-z0-9_.\-]{1,96}\.npy")
 
@@ -241,6 +250,7 @@ class LiquidConfig:
     settle_damping: float
     sleep: str
     initial_state: InitialState | None
+    max_contacts: int = DEFAULT_MAX_CONTACTS  # opt-in domain.max_contacts; absent = 4
 
     @property
     def device(self) -> str:
@@ -343,11 +353,14 @@ def parse(d) -> LiquidConfig:
     if solver.dt_min > solver.dt_max:
         _fail("solver.dt_min_s must not exceed solver.dt_max_s")
 
-    dom = _obj(d["domain"], "domain", {"static_box_geoms", "floor_geom"})
+    dom = _obj(d["domain"], "domain", {"static_box_geoms", "floor_geom"}, {"max_contacts"})
     boxes = _names(dom["static_box_geoms"], "domain.static_box_geoms")
     floor = _name(dom["floor_geom"], "domain.floor_geom")
     if floor not in boxes:
         _fail("domain.floor_geom must be one of domain.static_box_geoms")
+    max_contacts = DEFAULT_MAX_CONTACTS
+    if "max_contacts" in dom:
+        max_contacts = _int(dom["max_contacts"], "domain.max_contacts", DEFAULT_MAX_CONTACTS + 1, MAX_MAX_CONTACTS)
 
     if not isinstance(d["containers"], list):
         _fail("containers must be a list")
@@ -499,6 +512,7 @@ def parse(d) -> LiquidConfig:
         solver=solver,
         static_box_geoms=tuple(boxes),
         floor_geom=floor,
+        max_contacts=max_contacts,
         containers=tuple(containers),
         boundaries=tuple(boundaries),
         surface=surface,

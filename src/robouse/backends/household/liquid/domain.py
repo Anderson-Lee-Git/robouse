@@ -13,6 +13,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .config import DEFAULT_MAX_CONTACTS, MAX_MAX_CONTACTS
+
 SOLID_TOLERANCE_M = 2e-6  # a free particle centre deeper than this inside a static box is invalid
 CONTACT_OFFSET_M = 1e-6  # outward offset of a resolved contact (float32 world positions)
 
@@ -81,9 +83,14 @@ class SolidBox:
 
 
 class StaticDomain:
-    def __init__(self, boxes, radius, floor_name: str):
+    def __init__(self, boxes, radius, floor_name: str, max_contacts: int = DEFAULT_MAX_CONTACTS):
         self.boxes = list(boxes)
         self.radius = float(radius)
+        if isinstance(max_contacts, bool) or not isinstance(max_contacts, int):
+            raise ValueError("a liquid domain's max_contacts must be an integer")
+        if not DEFAULT_MAX_CONTACTS <= max_contacts <= MAX_MAX_CONTACTS:
+            raise ValueError(f"a liquid domain's max_contacts must be in [{DEFAULT_MAX_CONTACTS}, {MAX_MAX_CONTACTS}]")
+        self.max_contacts = max_contacts
         self.contacts: dict[str, int] = {}
         if not self.boxes or not np.isfinite(radius) or radius <= 0:
             raise ValueError("a liquid domain needs static boxes and a positive radius")
@@ -120,11 +127,12 @@ class StaticDomain:
             raise LiquidValidityError("free liquid passed below the floor")
 
     def resolve(self, start, end, velocity):
-        """Continuous contact of the motion start -> end with every box (up to four sequential contacts per step)."""
+        """Continuous contact of the motion start -> end with every box (up to max_contacts sequential contacts per
+        step, four by default; a step still in contact after them raises)."""
         start = np.asarray(start, float).copy()
         end = np.asarray(end, float).copy()
         velocity = np.asarray(velocity, float).copy()
-        for _ in range(4):
+        for _ in range(self.max_contacts):
             if not len(start):
                 return end, velocity
             first = np.full(len(start), np.inf)
@@ -163,7 +171,9 @@ class StaticDomain:
         raise LiquidValidityError("unresolved multiple static contacts in one SPH step")
 
 
-def make_domain(model, data, names: list[str], floor: str, radius: float) -> StaticDomain:
+def make_domain(
+    model, data, names: list[str], floor: str, radius: float, max_contacts: int = DEFAULT_MAX_CONTACTS
+) -> StaticDomain:
     """The domain of the named compiled collision boxes, which must not move (no joint above them)."""
     import mujoco
 
@@ -182,4 +192,4 @@ def make_domain(model, data, names: list[str], floor: str, radius: float) -> Sta
         boxes.append(
             SolidBox(name, np.array(data.geom_xpos[gid]), np.array(data.geom_xmat[gid]), np.array(model.geom_size[gid]))
         )
-    return StaticDomain(boxes, radius, floor)
+    return StaticDomain(boxes, radius, floor, max_contacts)
