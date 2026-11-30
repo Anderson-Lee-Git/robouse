@@ -696,7 +696,7 @@ def _parse_agy(events: list[dict], trial: Path) -> tuple[list[dict], dict]:
             if isinstance(cmd, str):
                 c["command"] = cmd
             # agy cuts a long parameter in the stream to about 500 characters ending in "…"
-            if any(isinstance(v, str) and len(v) >= 400 and v.endswith("\u2026") for v in c["args"].values()):
+            if any(_agy_cut(v) for v in c["args"].values()):
                 c["args_truncated"] = True
             err = info.get("error") if info.get("error") is not None else ev.get("error")
             if info.get("output") is not None:
@@ -743,7 +743,67 @@ def _parse_agy(events: list[dict], trial: Path) -> tuple[list[dict], dict]:
     # agy sends no text for the prompt: an empty user step is dropped, and the trial's own prompt goes first instead
     steps = [st for st in steps if not (st.pop("_agy_user", False) and not st["message"].strip())]
     meta["step_types"] = {k: v for k, v in meta["step_types"].items() if v}
+    meta["full_arguments"] = _agy_full_args([c for st in steps for c in st.get("calls", [])], trial)
     return steps, meta
+
+
+def _agy_cut(v: Any) -> bool:
+    return isinstance(v, str) and len(v) >= 400 and v.endswith("\u2026")
+
+
+def _agy_full_args(calls: list[dict], trial: Path) -> int | None:
+    """Put back the arguments agy's stream cut short, from the PreToolUse hook's records of the same calls (the
+    trial's agent/robouse-hooks.jsonl), which hold them whole; the number put back, or None without the log. The
+    stream names no call id: a call takes the next record of its tool whose arguments agree with the stream's, a cut
+    one where the whole value starts as the stream's does. A call none agrees with keeps `args_truncated`."""
+    from ..harnesses.antigravity_cli import HOOK_LOG
+
+    try:
+        lines = (trial / "agent" / HOOK_LOG).read_text().splitlines()
+    except OSError:
+        return None
+    recs: dict[str, list[dict]] = {}
+    for line in lines:
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(r, dict) and r.get("event") == "PreToolUse" and isinstance(r.get("args"), dict):
+            recs.setdefault(str(r.get("tool") or ""), []).append(r["args"])
+
+    def agrees(mine: dict, whole: dict) -> bool:
+        shared = [k for k in mine if k in whole]
+        for k in shared:
+            v, w = mine[k], whole[k]
+            if _agy_cut(v):
+                if not (isinstance(w, str) and w.startswith(v[:-1].rstrip())):
+                    return False
+            elif v != w and str(v) != str(w):
+                return False
+        return bool(shared) or not mine
+
+    pos: dict[str, int] = {}
+    restored = 0
+    for c in calls:
+        if c.get("agy_step_type") != "tool":
+            continue
+        mine, queue = recs.get(c["name"], []), pos.get(c["name"], 0)
+        j = next((j for j in range(queue, len(mine)) if agrees(c["args"], mine[j])), None)
+        if j is None:
+            continue
+        pos[c["name"]] = j + 1
+        if not c.get("args_truncated"):
+            continue
+        whole = mine[j]
+        for k, v in list(c["args"].items()):
+            if _agy_cut(v) and isinstance(whole.get(k), str):
+                c["args"][k] = whole[k]
+        if c["name"] == "run_command" and isinstance(c["args"].get("CommandLine"), str):
+            c["command"] = c["args"]["CommandLine"]
+        if not any(_agy_cut(v) for v in c["args"].values()):
+            c.pop("args_truncated", None)
+            restored += 1
+    return restored
 
 
 def _agy_final(meta: dict) -> dict | None:
@@ -1797,6 +1857,13 @@ def build(trial: Path, harness: str | None = None) -> tuple[dict, dict]:
             elif harness == "antigravity-cli":
                 steps, meta = _parse_agy(events, trial)
                 fm = _agy_final(meta)
+                cut = sum(1 for st in steps for c in st.get("calls", []) if c.get("args_truncated"))
+                if cut:
+                    notes.append(
+                        f"{cut} tool call(s) have arguments agy's stream cut short (arguments_truncated)"
+                        + ("; agent/robouse-hooks.jsonl is missing" if meta.get("full_arguments") is None else "")
+                        + "."
+                    )
             else:
                 steps, meta = [], {}
             if not events:

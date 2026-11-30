@@ -114,7 +114,8 @@ DEFAULT_STALL_S = 900
 USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo"
 
 # The hook program agy runs (stdlib only, `python -I`): `hook.py EVENT CAP LOG`, the event's JSON on stdin, the
-# decision as JSON on stdout. Every call is appended to LOG, which the runner reads (AgyTurnCap).
+# decision as JSON on stdout. Every call is appended to LOG, which the runner reads (AgyTurnCap) and keeps as the
+# trial's agent/robouse-hooks.jsonl; a tool call's record holds its whole arguments.
 HOOK_SOURCE = r'''
 import json, os, sys, time
 event, cap, log = sys.argv[1], int(sys.argv[2]), sys.argv[3]
@@ -152,6 +153,11 @@ elif event == "PreToolUse":
     call = msg.get("toolCall") or {}
     name, args = str(call.get("name") or ""), call.get("args")
     rec["tool"] = name
+    # the call's whole arguments, which agy's stream cuts at about 500 characters (atif uses them in their place);
+    # they are the model's own, and the rules below keep the login out of anything it could have read
+    rec["args"] = args
+    if call.get("id") is not None:
+        rec["id"] = call.get("id")
     if name not in TOOLS:
         why = (f"the tool {name} is not available here; use run_command for commands and read_file to read a file or "
                "look at an image")
@@ -641,6 +647,8 @@ def build(model, prompt, workspace: Path, task, env: dict):
     )
     if tc is not None:
         launch.config["agent_max_turns"] = cap
+    # the hook log, kept with the trial however it ends: the tool calls' whole arguments (atif)
+    launch.notes["collect"] = [[f"agy-home/{HOOK_LOG}", f"agent/{HOOK_LOG}"]]
     return launch
 
 

@@ -233,7 +233,12 @@ def test_the_launch_has_its_own_home_settings_hooks_and_deny_list(agy_env, monke
     assert set(launch.deny) == {agy_env / ".gemini", agy_env / ".config" / "antigravity"}
     assert launch.config["max_turns"] == 7 and launch.config["max_turns_method"] == "agy-hooks"
     assert launch.config["max_turns_enforced"] is True and launch.config["effort"] == "high"
-    assert launch.notes == {"model": "gemini-4-neon", "agy_version": "1.5.20", "account_verified_by": "token file"}
+    assert launch.notes == {
+        "model": "gemini-4-neon",
+        "agy_version": "1.5.20",
+        "account_verified_by": "token file",
+        "collect": [[f"agy-home/{agy.HOOK_LOG}", f"agent/{agy.HOOK_LOG}"]],  # kept with the trial
+    }
     assert launch.turn_cap is not None and launch.turn_cap.cap == 7
     text = json.dumps(launch.cmd) + json.dumps(launch.env) + json.dumps(launch.config) + json.dumps(launch.notes)
     assert SECRET not in text and REFRESH not in text and ACCOUNT not in text
@@ -355,6 +360,10 @@ def test_the_agent_can_view_files_and_images_but_never_reach_the_login(tmp_path)
         assert out["decision"] == "deny", (name, args)
         assert SECRET not in json.dumps(out)
     assert "BypassSandbox" in decide(*denied[0])["reason"]
+    long = "echo " + "y" * 3000
+    decide("run_command", {"CommandLine": long})
+    rec = json.loads((tmp_path / agy.HOOK_LOG).read_text().splitlines()[-1])
+    assert rec["tool"] == "run_command" and rec["args"] == {"CommandLine": long}  # whole, for the trajectory
     hint = _hook(tmp_path, "PreToolUse", {"toolCall": {"name": "invoke_subagent"}})["reason"]
     assert "read_file" in hint and "run_command" in hint
 
@@ -598,12 +607,55 @@ def test_a_real_agy_stream_becomes_a_whole_trajectory(tmp_path) -> None:
     assert "not matched" not in steps[-1]["message"] and "could not be matched" not in traj["notes"]
     done = by_name["run_command"][-1][1]
     assert done["extra"]["arguments_truncated"] is True  # agy cuts long parameters in its stream
+    assert (
+        "2 tool call(s) have arguments" in traj["notes"] and "robouse-hooks.jsonl is missing" in traj["notes"]
+    )  # and no hook log holds them whole here
     assert agent[-1]["message"].startswith("I have observed") and not agent[-1].get("tool_calls")
     kept = [s["message"] for s in steps if s["source"] == "system"]
     assert any("heartbeat" in m for m in kept) and any("checkpoint" in m for m in kept)
     fm = traj["final_metrics"]
     assert fm["total_prompt_tokens"] == 73737 + 626500 and fm["total_completion_tokens"] == 24733 + 10015
     assert len(index["steps"]) == len(steps)
+
+
+def test_the_hook_log_gives_back_arguments_the_stream_cut_short(tmp_path) -> None:
+    """agy's stream cuts a long argument to about 500 characters; the PreToolUse hook's record of the same call (kept
+    as agent/robouse-hooks.jsonl) holds it whole, and replaces it, matched by tool and order, denied calls included."""
+    from robouse.runner import atif
+
+    rows = [json.loads(line) for line in (FIXTURE / "stdout.jsonl").read_text().splitlines()]
+    calls: dict[int, dict] = {}
+    for r in rows:
+        u = r.get("step_update") or {}
+        if u.get("step_type") == "tool" and (u.get("tool_info") or {}).get("parameters"):
+            calls.setdefault(u["step_index"], {"tool": u["tool_info"]["name"], "args": u["tool_info"]["parameters"]})
+    cut = [c for c in calls.values() if c["args"].get("CommandLine", "").endswith("\u2026")]
+    assert len(cut) == 2 and cut[1]["args"]["CommandLine"].startswith("robo done")
+    whole = {id(c): c["args"]["CommandLine"][:-1] + "and the rest, " + "x" * 2500 + "'" for c in cut}
+    log = [{"event": "PreInvocation", "n": 0}]
+    for c in calls.values():
+        args = dict(c["args"], WaitMsBeforeAsync=0)
+        if id(c) in whole:
+            # first another run_command whose start differs: not this call's record
+            log.append({"event": "PreToolUse", "tool": "run_command", "args": {"CommandLine": "robo done 'other'"}})
+            args["CommandLine"] = whole[id(c)]
+        rec = {"event": "PreToolUse", "tool": c["tool"], "args": args}
+        if c["tool"] == "read_file":
+            rec["denied"] = True
+        log.append(rec)
+    trial = _agy_trial(tmp_path)
+    (trial / "agent" / agy.HOOK_LOG).write_text("".join(json.dumps(r) + "\n" for r in log))
+    traj, _ = atif.build(trial, "antigravity-cli")
+    sent = [c for s in traj["steps"] for c in s.get("tool_calls", [])]
+    done = next(c for c in sent if c["arguments"].get("CommandLine", "").startswith("robo done"))
+    assert done["arguments"]["CommandLine"] == whole[id(cut[1])] and "WaitMsBeforeAsync" not in done["arguments"]
+    assert sum(c["arguments"].get("CommandLine") in whole.values() for c in sent) == 2
+    results = [r for s in traj["steps"] for r in s.get("observation", {}).get("results", [])]
+    assert not any(r.get("extra", {}).get("arguments_truncated") for r in results)
+    assert "cut short" not in traj["notes"]
+    # the robo request is still placed in the call that sent it
+    res = next(r for r in results if r["source_call_id"] == done["tool_call_id"])
+    assert res["extra"]["robo_requests"] == 1
 
 
 def test_images_the_agent_views_are_in_its_trajectory(tmp_path) -> None:
@@ -689,6 +741,8 @@ def test_a_trial_stops_at_the_turn_cap(agy_env, monkeypatch, tmp_path) -> None:
     result = json.loads((d / "result.json").read_text())
     assert result["turn_cap"]["reached"] is True and result["turn_cap"]["model_requests_started"] == 4
     assert res["outcome"] != "done" and res["exception"] is None, res  # scored as the model's own result
+    kept = (d / "agent" / agy.HOOK_LOG).read_text().splitlines()  # kept with an unfinished episode too
+    assert sum(json.loads(r)["event"] == "PreInvocation" for r in kept) == 4
 
 
 def test_a_trial_stops_at_the_wall_clock(agy_env, monkeypatch, tmp_path) -> None:
@@ -698,5 +752,6 @@ def test_a_trial_stops_at_the_wall_clock(agy_env, monkeypatch, tmp_path) -> None
     t0 = time.time()
     res, d = _trial(tmp_path / "job", timeout=8, max_turns=400)
     assert time.time() - t0 < 90
+    assert (d / "agent" / agy.HOOK_LOG).is_file()  # and with one stopped at the wall clock
     result = json.loads((d / "result.json").read_text())
     assert res["outcome"] != "done" and result["turn_cap"]["reached"] is False, res

@@ -904,8 +904,9 @@ def run_trial(
         shutil.copy(f, tdir / "artifacts" / "observations" / f.name)
     if harness.startswith("mini-swe-agent") and (ws / ".robouse" / "mini_traj.json").exists():
         shutil.copy(ws / ".robouse" / "mini_traj.json", tdir / "agent" / "mini_traj.json")
-    for src, dst in (launch.notes.get("collect") or []) if launch else []:  # a harness's own transcript
-        found = sorted((ws / ".robouse" / src).rglob("*.jsonl"), key=lambda f: f.stat().st_mtime)
+    for src, dst in (launch.notes.get("collect") or []) if launch else []:  # a harness's own transcript or log
+        where = ws / ".robouse" / src
+        found = [where] if where.is_file() else sorted(where.rglob("*.jsonl"), key=lambda f: f.stat().st_mtime)
         if found:
             shutil.copy(found[-1], tdir / dst)
 
