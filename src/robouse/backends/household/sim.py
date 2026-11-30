@@ -387,6 +387,9 @@ class HouseholdSim:
             self.behaviour_obj = self._plugin(self.behaviour_cls, self.world, dict(self.ep.behaviour_config))
         for _ in range(self.ep.reset_settle_steps):  # the scene comes to rest; part of the reset, not the budget
             self._control_step(home, np.zeros(7), count=False)
+        for e in self.extensions:
+            if e.after_reset:
+                self._plugin(e.after_reset, self.world)
         self.tick = 0
         self.ik_refusals = 0
         self.last_ik = None

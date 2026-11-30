@@ -138,14 +138,20 @@ class PuddleSleep:
         self.wake_time = None
         self.wake_body = None
 
+    def _limit(self):
+        return self.motion_m
+
+    def _movement(self, name, pos, R):
+        """Translation plus extent x rotation of a boundary since its rest pose (the wake measure)."""
+        p0, R0 = self.initial[name]
+        extent = max(np.linalg.norm(self.meshes[name].hi), np.linalg.norm(self.meshes[name].lo))
+        return float(np.linalg.norm(pos - p0) + extent * np.linalg.norm(R - R0))
+
     def update(self, fluid, poses):
         if not self.sleeping:
             return
         for name, (pos, R) in poses.items():
-            p0, R0 = self.initial[name]
-            extent = max(np.linalg.norm(self.meshes[name].hi), np.linalg.norm(self.meshes[name].lo))
-            movement = np.linalg.norm(pos - p0) + extent * np.linalg.norm(R - R0)
-            if movement <= self.motion_m:
+            if self._movement(name, pos, R) <= self._limit():
                 continue
             if self.meshes[name].within(fluid.positions()[fluid.free_mask], pos, R, 2 * self.spacing).any():
                 self.sleeping = False
@@ -161,21 +167,50 @@ class ContainerSleep(PuddleSleep):
     wake it. This does not freeze a spill or re-freeze an active pour.
     """
 
-    def __init__(self, meshes, poses, spacing, owners, motion_m=1e-5):
+    def __init__(self, meshes, poses, spacing, owners, motion_m=1e-5, settle_m=None):
         super().__init__(meshes, poses, spacing, motion_m)
         self.owners = frozenset(owners)
         if not self.owners or not self.owners <= set(poses):
             raise ValueError("container sleep requires known owning containers")
+        # sleep containers_after_reset: through the reset settling the wake limit is settle_m, then end_settling()
+        # carries the frozen particles with their containers and takes the rest poses there
+        self.settle_m = settle_m
+        self.settling = settle_m is not None
+        self.settle_motion_m = 0.0  # the largest boundary movement seen while settling
+
+    def _limit(self):
+        return self.settle_m if self.settling else self.motion_m
 
     def update(self, fluid, poses):
         if not self.sleeping:
             return
         for name in self.owners:
             pos, R = poses[name]
-            p0, R0 = self.initial[name]
-            extent = max(np.linalg.norm(self.meshes[name].hi), np.linalg.norm(self.meshes[name].lo))
-            if np.linalg.norm(pos - p0) + extent * np.linalg.norm(R - R0) > self.motion_m:
+            movement = self._movement(name, pos, R)
+            if self.settling:
+                self.settle_motion_m = max(self.settle_motion_m, movement)
+            if movement > self._limit():
                 self.sleeping = False
                 self.wake_time, self.wake_body = fluid.time, name
                 return
         super().update(fluid, poses)
+
+    def end_settling(self, fluid, poses, owner_of):
+        """End of the reset settling: move each still-frozen particle rigidly with its owning container from the rest
+        pose to `poses` ({name: (pos, R)}), then take `poses` as the rest poses. `owner_of` names each particle's
+        container (as labelled when the sleep was armed). A liquid woken while settling is left as it is."""
+        if not self.settling:
+            return
+        self.settling = False
+        if not self.sleeping:
+            return
+        x = fluid.positions()
+        free = fluid.free_mask
+        for name in self.owners:
+            p0, R0 = self.initial[name]
+            p1, R1 = poses[name]
+            ids = np.flatnonzero((owner_of == name) & free)
+            if len(ids):
+                local = (x[ids].astype(np.float64) - p0) @ R0
+                x[ids] = local @ np.asarray(R1).T + p1
+        self.initial = {k: (np.array(p, float), np.array(R, float)) for k, (p, R) in poses.items()}

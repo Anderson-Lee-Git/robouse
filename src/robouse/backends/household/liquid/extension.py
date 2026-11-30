@@ -11,6 +11,7 @@ rendered surface, on the generic hooks of extensions.py.
   (solver.Fluid on the CPU, gpu.solver.WarpFluid under contract 1.2.0). The native fluid
   is kept for the process and reused through an exact reset when the configuration, boundary meshes, initial poses
   and particles are the same; otherwise it is rebuilt.
+- `after_reset(world)` (once, after the reset settling) arms sleep `containers_after_reset` (config.py).
 - `after_substep(world)` advances the fluid to the MuJoCo time. Within each 2 ms MuJoCo substep the animated
   boundaries move along the straight line between their poses before and after it (position linear, rotation along
   the shortest arc), with that motion's velocity.
@@ -47,6 +48,8 @@ from .surface import GEOM as SURFACE_GEOM
 from .surface import SurfaceRenderer, add_to_spec
 
 _INITIAL: dict[str, np.ndarray] = {}  # sha256 -> initial state checked by prepare
+RESET_SETTLE_M = 5e-4  # sleep containers_after_reset: largest container settling (m) carried through the reset
+
 _FLUID: dict = {"fluid": None, "key": None, "workdir": None, "settle": None}
 
 
@@ -249,11 +252,14 @@ class Extension:
             if not np.all(self._labels() == "surface"):
                 raise ValueError("liquid: sleep puddle needs every particle resting on the surface")
             self.sleep = PuddleSleep(self.contact_meshes, self._prev, mat.spacing)
-        elif cfg.sleep == "containers":
-            owners = set(self._labels())
+        elif cfg.sleep in ("containers", "containers_after_reset"):
+            labels = self._labels()
+            owners = set(labels)
             if not owners <= set(self.containers):
-                raise ValueError("liquid: sleep containers needs all liquid inside containers")
-            self.sleep = ContainerSleep(self.contact_meshes, self._prev, mat.spacing, owners)
+                raise ValueError(f"liquid: sleep {cfg.sleep} needs all liquid inside containers")
+            settle_m = RESET_SETTLE_M if cfg.sleep == "containers_after_reset" else None
+            self.sleep = ContainerSleep(self.contact_meshes, self._prev, mat.spacing, owners, settle_m=settle_m)
+            self._sleep_owner = np.array(labels, dtype=object)
 
         # rendered surfaces: [(source name or None, particle index range or None, renderer)]
         if cfg.per_source_colour:
@@ -321,6 +327,14 @@ class Extension:
         self.timing["sph_s"] += time.perf_counter() - c0
         self.timing["syncs"] += 1
         self._prev, self._t_prev = new, t
+
+    def after_reset(self, world) -> None:
+        """End of the reset settling: sleep containers_after_reset carries the frozen liquid with its containers'
+        settling and takes their rest poses here (config.py)."""
+        if self.sleep is not None and getattr(self.sleep, "settling", False):
+            self.sleep.end_settling(self.fluid, self._poses(), self._sleep_owner)
+            self._label_cache = (None, None)
+            self.fluid.validate()
 
     # ---- queries -------------------------------------------------------------------------------------------------------
     def _state_key(self):
@@ -427,6 +441,11 @@ class Extension:
                 "sleeping": self.sleep.sleeping,
                 "wake_time_s": self.sleep.wake_time,
                 "wake_boundary": self.sleep.wake_body,
+                **(
+                    {"armed_after_reset": True, "reset_settle_motion_m": self.sleep.settle_motion_m}
+                    if getattr(self.sleep, "settle_m", None) is not None
+                    else {}
+                ),
             },
             "absorbers": {a.name: a.report(f.mat.particle_volume) for a in f.absorbers},
         }

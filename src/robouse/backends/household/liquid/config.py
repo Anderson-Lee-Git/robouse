@@ -24,7 +24,7 @@ identity. Errors name fields, never paths or task names.
                 (1.1.0 only: a source may add "rgba": [r, g, b, a], see below)
      "absorbers": [{"boundary": "sponge", "capacity_ml": 100, "contact_m": 0.0025}],
      "settle": {"seconds": 0.3, "damping": 0.9},
-     "sleep": "none" | "puddle" | "containers",
+     "sleep": "none" | "puddle" | "containers" | "containers_after_reset",
      "initial_state": null | {"file": "liquid/initial_state.npy", "sha256": "...", "frame": "world"}}
 
 Contract 1.1.0 is 1.0.0 plus an optional per-source colour: `"rgba": [r, g, b, a]` (each in [0, 1]) on any source.
@@ -46,6 +46,14 @@ backend id versions the numerics within 1.2.0: `warp-1.19.0-dfsph-cuda-f32-v1` s
 sampler does (coincident samples stack at the pole of a revolved vessel and overflow the boundary neighbour list);
 `warp-1.19.0-dfsph-cuda-f32-v2` thins each mesh boundary's samples to a minimum spacing (gpu/thinning.py). Both stay
 loadable; a package names the one it was validated on.
+
+Sleep `containers_after_reset` (any contract) is `containers` armed at the end of the reset settling instead of at
+the extension's construction. `containers` takes its rest poses before the reset settling, so a container that settles
+on its support by even a few micrometres wakes the liquid on the first substep and the liquid then never sleeps. Under
+`containers_after_reset` the liquid stays frozen through the reset settling while each owning container moves less
+than RESET_SETTLE_M (translation plus extent x rotation); at the end of the reset its particles are carried rigidly by
+their container's net settling motion and the rest poses are taken there. A larger motion during the reset wakes the
+liquid exactly as `containers` does. After the reset the wake rule is `containers`'s.
 """
 
 from __future__ import annotations
@@ -63,7 +71,7 @@ GPU_BACKENDS = (
 )  # backends/<id>.json, "device": "cuda"
 GPU_TENSION = ("none", "jeske2023")
 TENSION_METHODS = {"none": 0, "becker2007": 1, "akinci2013": 2, "he2014": 3, "jeske2023": 4}
-SLEEP = ("none", "puddle", "containers")
+SLEEP = ("none", "puddle", "containers", "containers_after_reset")
 MAX_THREADS = 64
 _NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\-/]{0,127}")
 _FILE = re.compile(r"liquid/[A-Za-z0-9_.\-]{1,96}\.npy")
@@ -469,8 +477,8 @@ def parse(d) -> LiquidConfig:
         _fail(f"sleep must be one of {list(SLEEP)}")
     if sleep == "puddle" and any(s.container for s in sources):
         _fail("sleep puddle needs puddle sources only")
-    if sleep == "containers" and any(s.container is None for s in sources):
-        _fail("sleep containers needs container sources only")
+    if sleep in ("containers", "containers_after_reset") and any(s.container is None for s in sources):
+        _fail(f"sleep {sleep} needs container sources only")
 
     init = None
     if d["initial_state"] is not None:
