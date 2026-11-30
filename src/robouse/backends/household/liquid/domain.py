@@ -90,6 +90,14 @@ class StaticDomain:
         self.floor = next((b for b in self.boxes if b.name == floor_name), None)
         if self.floor is None or not np.allclose(self.floor.rotation[:, 2], [0, 0, 1], atol=1e-8):
             raise ValueError("the floor geom must be a horizontal box of the domain")
+        # every box's world AABB, for one vectorised overlap test against a point cloud's bounds (same boxes, same
+        # order and the same per-box tests as a loop over all of them; only the cheap rejections are batched)
+        self._lo = np.array([b.lo for b in self.boxes])
+        self._hi = np.array([b.hi for b in self.boxes])
+
+    def _near(self, lo, hi, pad=0.0):
+        """Indices (ascending) of the boxes whose AABB, grown by `pad`, overlaps the bounds lo..hi."""
+        return np.flatnonzero(~(np.any(hi < self._lo - pad, axis=1) | np.any(lo > self._hi + pad, axis=1)))
 
     def validate(self, points) -> None:
         """Raise when a point lies inside a static box or outside the floor's footprint (one radius of reach) or
@@ -98,9 +106,8 @@ class StaticDomain:
         if not len(points):
             return
         lo, hi = points.min(0), points.max(0)
-        for box in self.boxes:
-            if np.any(hi < box.lo) or np.any(lo > box.hi):
-                continue
+        for k in self._near(lo, hi):
+            box = self.boxes[k]
             ids = np.flatnonzero(np.all(points >= box.lo, axis=1) & np.all(points <= box.hi, axis=1))
             local = (points[ids] - box.centre) @ box.rotation
             if np.any(np.all(box.half - np.abs(local) > SOLID_TOLERANCE_M, axis=1)):
@@ -125,11 +132,10 @@ class StaticDomain:
             owner = np.full(len(start), -1, int)
             swept_lo, swept_hi = np.minimum(start, end), np.maximum(start, end)
             cloud_lo, cloud_hi = swept_lo.min(0), swept_hi.max(0)
-            for k, box in enumerate(self.boxes):
+            for k in self._near(cloud_lo, cloud_hi, self.radius):
+                box = self.boxes[k]
                 lo = box.lo - self.radius
                 hi = box.hi + self.radius
-                if np.any(cloud_hi < lo) or np.any(cloud_lo > hi):
-                    continue
                 ix = np.flatnonzero(np.all(swept_hi >= lo, axis=1) & np.all(swept_lo <= hi, axis=1))
                 if not len(ix):
                     continue
