@@ -212,7 +212,13 @@ class Extension:
                 raise ValueError("liquid: initial_state does not hold the sources' particle count")
             particles = x
 
-        self.domain_args = (list(cfg.static_box_geoms), cfg.floor_geom, mat.particle_radius, cfg.max_contacts)
+        self.domain_args = (
+            list(cfg.static_box_geoms),
+            cfg.floor_geom,
+            mat.particle_radius,
+            cfg.max_contacts,
+            cfg.contact_tolerance_m,
+        )
         key = self._key(bms, particles)
         f = _FLUID["fluid"]
         self.reused = f is not None and _FLUID["key"] == key

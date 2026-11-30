@@ -13,7 +13,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .config import DEFAULT_MAX_CONTACTS, MAX_MAX_CONTACTS
+from .config import DEFAULT_MAX_CONTACTS, MAX_CONTACT_TOLERANCE_M, MAX_MAX_CONTACTS
 
 SOLID_TOLERANCE_M = 2e-6  # a free particle centre deeper than this inside a static box is invalid
 CONTACT_OFFSET_M = 1e-6  # outward offset of a resolved contact (float32 world positions)
@@ -47,8 +47,14 @@ class SolidBox:
         extent = np.abs(self.rotation) @ self.half
         self.lo, self.hi = self.centre - extent, self.centre + extent
 
-    def intersect(self, start, end, radius):
-        """Swept point against the radius-expanded box (conservative at rounded edges): (hit, t, world normal)."""
+    def intersect(self, start, end, radius, tolerance=0.0):
+        """Swept point against the radius-expanded box (conservative at rounded edges): (hit, t, world normal).
+
+        A point already inside the expanded box (its shell) is hit when its motion has an inward component along the
+        nearest face normal below -tolerance. tolerance 0 (the default) is the exact test `< 0`; a positive tolerance
+        (opt-in, domain.contact_tolerance_m) treats a motion whose inward component is a rounding residue of a
+        projected tangent (about -1e-17 m) as tangent, so a particle sliding along a wall is not re-hit by the same
+        face until the sequential-contact limit."""
         a = (start - self.centre) @ self.rotation
         b = (end - self.centre) @ self.rotation
         delta = b - a
@@ -75,7 +81,7 @@ class SolidBox:
             axes_shell = (h - np.abs(a)).argmin(1)
             ns = np.zeros_like(a)
             ns[rows, axes_shell] = np.where(a[rows, axes_shell] >= 0, 1.0, -1.0)
-            inward = np.einsum("ij,ij->i", delta, ns) < 0
+            inward = np.einsum("ij,ij->i", delta, ns) < -tolerance
             hit |= shell & inward
             normal[shell & inward] = ns[shell & inward]
             t_enter[shell & inward] = 0
@@ -83,7 +89,14 @@ class SolidBox:
 
 
 class StaticDomain:
-    def __init__(self, boxes, radius, floor_name: str, max_contacts: int = DEFAULT_MAX_CONTACTS):
+    def __init__(
+        self,
+        boxes,
+        radius,
+        floor_name: str,
+        max_contacts: int = DEFAULT_MAX_CONTACTS,
+        contact_tolerance: float = 0.0,
+    ):
         self.boxes = list(boxes)
         self.radius = float(radius)
         if isinstance(max_contacts, bool) or not isinstance(max_contacts, int):
@@ -91,6 +104,9 @@ class StaticDomain:
         if not DEFAULT_MAX_CONTACTS <= max_contacts <= MAX_MAX_CONTACTS:
             raise ValueError(f"a liquid domain's max_contacts must be in [{DEFAULT_MAX_CONTACTS}, {MAX_MAX_CONTACTS}]")
         self.max_contacts = max_contacts
+        self.contact_tolerance = float(contact_tolerance)
+        if not 0.0 <= self.contact_tolerance <= MAX_CONTACT_TOLERANCE_M:
+            raise ValueError(f"a liquid domain contact tolerance must be in [0, {MAX_CONTACT_TOLERANCE_M}] m")
         self.contacts: dict[str, int] = {}
         if not self.boxes or not np.isfinite(radius) or radius <= 0:
             raise ValueError("a liquid domain needs static boxes and a positive radius")
@@ -147,7 +163,7 @@ class StaticDomain:
                 ix = np.flatnonzero(np.all(swept_hi >= lo, axis=1) & np.all(swept_lo <= hi, axis=1))
                 if not len(ix):
                     continue
-                hit, t, n = box.intersect(start[ix], end[ix], self.radius)
+                hit, t, n = box.intersect(start[ix], end[ix], self.radius, self.contact_tolerance)
                 update = hit & (t < first[ix])
                 ids = ix[update]
                 first[ids] = t[update]
@@ -172,7 +188,13 @@ class StaticDomain:
 
 
 def make_domain(
-    model, data, names: list[str], floor: str, radius: float, max_contacts: int = DEFAULT_MAX_CONTACTS
+    model,
+    data,
+    names: list[str],
+    floor: str,
+    radius: float,
+    max_contacts: int = DEFAULT_MAX_CONTACTS,
+    contact_tolerance: float = 0.0,
 ) -> StaticDomain:
     """The domain of the named compiled collision boxes, which must not move (no joint above them)."""
     import mujoco
@@ -192,4 +214,4 @@ def make_domain(
         boxes.append(
             SolidBox(name, np.array(data.geom_xpos[gid]), np.array(data.geom_xmat[gid]), np.array(model.geom_size[gid]))
         )
-    return StaticDomain(boxes, radius, floor, max_contacts)
+    return StaticDomain(boxes, radius, floor, max_contacts, contact_tolerance)

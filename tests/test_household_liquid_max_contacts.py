@@ -114,3 +114,36 @@ def test_config_max_contacts_is_optional():
         d["domain"]["max_contacts"] = bad
         with pytest.raises(C.LiquidConfigError):
             C.parse(d)
+    d = copy.deepcopy(block)
+    d["domain"].update(max_contacts=8, contact_tolerance_m=1e-10)
+    cfg = C.parse(d)
+    assert (cfg.max_contacts, cfg.contact_tolerance_m) == (8, 1e-10)
+
+
+# three later SPH steps from the same bowl: a particle in one tile's shell re-hit by that face on every contact by the
+# projection's rounding residue (shell trap); eight contacts alone do not resolve them, the shell tolerance does
+TRAP = json.loads((Path(__file__).parent / "fixtures" / "liquid_shell_trap_contacts.json").read_text())["cases"]
+
+
+@pytest.mark.parametrize("case", range(len(TRAP)))
+def test_shell_trap_needs_the_tolerance(case):
+    c = TRAP[case]
+    boxes = [SolidBox(b["name"], b["centre"], b["rotation"], b["half"]) for b in c["boxes"]]
+    start, end, vel = (np.array(c[k]) for k in ("start", "end", "velocity"))
+    with pytest.raises(LiquidValidityError, match="unresolved multiple static contacts"):
+        StaticDomain(boxes, c["radius"], boxes[0].name, max_contacts=8).resolve(start, end, vel)
+    dom = StaticDomain(boxes, c["radius"], boxes[0].name, max_contacts=8, contact_tolerance=1e-10)
+    x, _ = dom.resolve(start, end, vel)
+    dom.validate(x)
+    for b in boxes:
+        local = (x - b.centre) @ b.rotation
+        assert not np.any(np.all(b.half - np.abs(local) > SOLID_TOLERANCE_M, axis=1))
+
+
+@pytest.mark.parametrize("case", range(len(SEAM)))
+def test_seam_resolves_with_both_options(case):
+    c = SEAM[case]
+    boxes = [SolidBox(b["name"], b["centre"], b["rotation"], b["half"]) for b in c["boxes"]]
+    dom = StaticDomain(boxes, c["radius"], boxes[0].name, max_contacts=8, contact_tolerance=1e-10)
+    x, _ = dom.resolve(*(np.array(c[k]) for k in ("start", "end", "velocity")))
+    dom.validate(x)

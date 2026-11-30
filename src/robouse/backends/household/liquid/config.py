@@ -61,6 +61,17 @@ motion is still in contact after them raises "unresolved multiple static contact
 seam of two tiled boxes, sliding between one box's face and the neighbouring box's exposed side face, removes a
 shrinking inward residue on each contact and can need a fifth. A package without the key runs bit-identically to a
 robouse without it; a robouse without it refuses the key as an unknown domain field.
+
+Optional `domain.contact_tolerance_m` (any contract; absent = 0 = the exact test) is the static contact's shell
+tolerance in metres, in (0, MAX_CONTACT_TOLERANCE_M]. A particle centre already within one radius of a static box
+(its shell) is in contact when its step moves inward along the nearest face normal; the exact test is `< 0`. After a
+contact the remaining motion is projected onto the face's tangent plane, and the projection's float rounding can
+leave an inward component of about -1e-17 m that never changes: the same face is then hit again on every sequential
+contact until the four-contact limit raises "unresolved multiple static contacts" (seen where a particle slides along
+a wall of tiled boxes and enters a neighbouring tile's shell). With a tolerance, an inward component above
+-contact_tolerance_m counts as tangent. Penetration still cannot exceed SOLID_TOLERANCE_M unnoticed (validate raises),
+and an unresolved step still raises. A package without the key runs bit-identically to a robouse without it; a
+robouse without it refuses the key as an unknown domain field.
 """
 
 from __future__ import annotations
@@ -82,6 +93,7 @@ SLEEP = ("none", "puddle", "containers", "containers_after_reset")
 MAX_THREADS = 64
 DEFAULT_MAX_CONTACTS = 4  # sequential static contacts per particle and SPH step (domain.max_contacts absent)
 MAX_MAX_CONTACTS = 16
+MAX_CONTACT_TOLERANCE_M = 1e-6  # upper bound of the opt-in domain.contact_tolerance_m (static shell contact)
 _NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\-/]{0,127}")
 _FILE = re.compile(r"liquid/[A-Za-z0-9_.\-]{1,96}\.npy")
 
@@ -251,6 +263,7 @@ class LiquidConfig:
     sleep: str
     initial_state: InitialState | None
     max_contacts: int = DEFAULT_MAX_CONTACTS  # opt-in domain.max_contacts; absent = 4
+    contact_tolerance_m: float = 0.0  # opt-in domain.contact_tolerance_m; 0 is the exact shell contact test
 
     @property
     def device(self) -> str:
@@ -353,7 +366,7 @@ def parse(d) -> LiquidConfig:
     if solver.dt_min > solver.dt_max:
         _fail("solver.dt_min_s must not exceed solver.dt_max_s")
 
-    dom = _obj(d["domain"], "domain", {"static_box_geoms", "floor_geom"}, {"max_contacts"})
+    dom = _obj(d["domain"], "domain", {"static_box_geoms", "floor_geom"}, {"max_contacts", "contact_tolerance_m"})
     boxes = _names(dom["static_box_geoms"], "domain.static_box_geoms")
     floor = _name(dom["floor_geom"], "domain.floor_geom")
     if floor not in boxes:
@@ -361,6 +374,11 @@ def parse(d) -> LiquidConfig:
     max_contacts = DEFAULT_MAX_CONTACTS
     if "max_contacts" in dom:
         max_contacts = _int(dom["max_contacts"], "domain.max_contacts", DEFAULT_MAX_CONTACTS + 1, MAX_MAX_CONTACTS)
+    contact_tolerance = 0.0
+    if "contact_tolerance_m" in dom:
+        contact_tolerance = _num(
+            dom["contact_tolerance_m"], "domain.contact_tolerance_m", 0, MAX_CONTACT_TOLERANCE_M, lo_open=True
+        )
 
     if not isinstance(d["containers"], list):
         _fail("containers must be a list")
@@ -513,6 +531,7 @@ def parse(d) -> LiquidConfig:
         static_box_geoms=tuple(boxes),
         floor_geom=floor,
         max_contacts=max_contacts,
+        contact_tolerance_m=contact_tolerance,
         containers=tuple(containers),
         boundaries=tuple(boundaries),
         surface=surface,
