@@ -1,4 +1,4 @@
-"""A compiled scene package: what the household backend loads for one episode (`household-episode`, spec 1.4.0; the
+"""A compiled scene package: what the household backend loads for one episode (`household-episode`, spec 1.5.0; the
 benchmark's `docs/specification.md` "Compiled package" and `episode.schema.json` own the format).
 
     <package>/episode.json   entry point (below); its sha256 is the package's identity
@@ -7,7 +7,7 @@ benchmark's `docs/specification.md` "Compiled package" and `episode.schema.json`
     <package>/assets/...     what scene.xml refers to
     <package>/plugin/...     goal.py (`goal:Goal`), behaviour.py (`behaviour:Behaviour`) and their vendored helpers
 
-episode.json: {"format": "household-episode", "format_version": "1.n.y" (n <= 4), "scene": "scene.xml",
+episode.json: {"format": "household-episode", "format_version": "1.n.y" (n <= 5), "scene": "scene.xml",
   "robot": {"model": "fr3_2f85", "base": {"pos": [3], "quat": [w x y z]},
             "pedestal": {"half_extents_m": [2], "height_m": h, "rgba": [4]},
             "initial_qpos": [7], "initial_gripper_open": 0..1},
@@ -23,9 +23,9 @@ episode.json: {"format": "household-episode", "format_version": "1.n.y" (n <= 4)
                                      registered there and its module importable
 
 `format_version` follows the spec's minor rule: a minor only adds optional fields or enum values, so this backend
-reads any 1.n.y with n <= 4 unchanged (1.0.0 packages included) and refuses a newer minor or another major. Spec 1.1
-added liquid contracts 1.1.0 and 1.2.0 and `compute.device` "gpu"; 1.2 and 1.3 changed no package field; 1.4 added
-deformable objects: the optional `trace.flexes` names each object's flex in scene.xml (a grid flexcomp whose vertex
+reads any 1.n.y with n <= 5 unchanged (1.0.0 packages included) and refuses a newer minor or another major. Spec 1.1
+added liquid contracts 1.1.0 and 1.2.0 and `compute.device` "gpu"; 1.2, 1.3 and 1.4 changed no package field; 1.5
+added deformable objects: the optional `trace.flexes` names each object's flex in scene.xml (a grid flexcomp whose vertex
 bodies sit under the object's static root body), and the state trace records its vertices (state_trace.py 2.1.0).
 
 The protocol constants (render, control, budgets other than reset_settle_steps) must equal the backend's own. Nothing
@@ -44,7 +44,7 @@ from . import extensions as X
 from .robot import CONTROL_DT, PHYSICS_DT, RENDER
 
 FORMAT = "household-episode"
-SPEC_MAJOR_MINOR = (1, 4)  # newest spec this backend reads; it reads 1.0.x to 1.4.x
+SPEC_MAJOR_MINOR = (1, 5)  # newest spec this backend reads; it reads 1.0.x to 1.5.x
 MAX_STEPS_CAP = 45_000  # technical cap: 900 s of robot time at 50 Hz
 SETTLE_STEPS = 25  # holding still after `done`, before the goal check
 RESERVED_CAMERAS = ("camera_1", "camera_2")
@@ -239,10 +239,10 @@ def load(root, *, verify_files: bool = True) -> Episode:
         if not all(isinstance(v, str) and _SEMVER_RE.match(v) for v in helpers.values()):
             raise PackageError("plugins.helpers versions must be semver strings")
     tr = dict(_obj(d, "trace", {"objects", "fixtures", "room"}, optional={"flexes"}))
-    if "flexes" in tr:  # spec 1.4: deformable objects
+    if "flexes" in tr:  # spec 1.5: deformable objects
         flexes = tr["flexes"]
-        if int(m[2]) < 4 or not isinstance(flexes, dict) or not flexes:
-            raise PackageError("trace.flexes needs format_version 1.4 or later and at least one object")
+        if int(m[2]) < 5 or not isinstance(flexes, dict) or not flexes:
+            raise PackageError("trace.flexes needs format_version 1.5 or later and at least one object")
         objs = tr["objects"] if isinstance(tr["objects"], list) else []
         for k, v in flexes.items():
             if k not in objs or not (isinstance(v, str) and v.startswith(k + "/") and len(v) > len(k) + 1):
@@ -329,7 +329,7 @@ def check_scene(spec) -> None:
 
 
 def check_flexes(model, trace: dict) -> None:
-    """Every `trace.flexes` entry (spec 1.4) is a flex of the compiled scene whose vertex bodies all sit under its
+    """Every `trace.flexes` entry (spec 1.5) is a flex of the compiled scene whose vertex bodies all sit under its
     object's root body."""
     import mujoco
 

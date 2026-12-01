@@ -6,7 +6,7 @@ trial). It is never part of an observation, a reply or anything a policy can req
 development episodes (ROBOUSE_STATE_TRACE=0) do not write it, and run folders are denied to policies. Same line
 structure as the RoboCasa trace (backends/robocasa/state_trace.py, 1.1.0), so its readers work unchanged; 2.0.0 adds
 contact forces and the robot's joint-level state, and names things by the package's instance names; 2.1.0 adds the
-vertices of deformable objects (spec 1.4 packages' `trace.flexes`) and is otherwise unchanged.
+vertices of deformable objects (spec 1.5 packages' `trace.flexes`) and is otherwise unchanged.
 
 Lines, in order:
   header  {"kind": "header", "format", "version", "backend": "household", "package": identity (sha256 of
@@ -153,7 +153,7 @@ class Tracer:
             while k > 0 and k not in roots:
                 k = int(parent[k])
             owner[b] = roots.get(k, "")
-        # deformable objects (spec 1.4 `trace.flexes`): their flex's vertex range and radius; the vertex bodies are
+        # deformable objects (spec 1.5 `trace.flexes`): their flex's vertex range and radius; the vertex bodies are
         # the object itself, not parts
         self.obj_flex: dict[str, tuple[int, int, float]] = {}
         self.flex_meta: dict[str, dict] = {}

@@ -1,4 +1,4 @@
-"""Deformable objects in household packages (spec 1.4): `trace.flexes` is read and checked, and the physical-state
+"""Deformable objects in household packages (spec 1.5): `trace.flexes` is read and checked, and the physical-state
 trace (2.1.0) records the flex's vertices.
 Needs the vendored Menagerie models (`python -m robouse.backends.household.assets fetch`); skips without them.
 """
@@ -41,7 +41,7 @@ def edit_episode(root, fn) -> None:
     P.write_files_map(root)
 
 
-def cloth_pkg(root, *, version="1.4.0", flexes=None):
+def cloth_pkg(root, *, version="1.5.0", flexes=None):
     """The test scene with a 4 x 3 cloth (object `cloth`, flex `cloth/sheet`) traced as a deformable object."""
     root = testscene.write(root)
     xml = (root / "scene.xml").read_text().replace("  </worldbody>", CLOTH, 1)
@@ -63,7 +63,7 @@ def pkg(tmp_path_factory):
 
 def test_flex_package_loads(pkg):
     ep = P.load(pkg)
-    assert ep.format_version == "1.4.0" and ep.trace["flexes"] == {"cloth": "cloth/sheet"}
+    assert ep.format_version == "1.5.0" and ep.trace["flexes"] == {"cloth": "cloth/sheet"}
     b = HouseholdBackend({"package": str(pkg), "control": "eef"})
     b.reset(0)
     m = b.sim.world.model
@@ -78,12 +78,12 @@ def test_package_without_flexes_is_unchanged(tmp_path):
 @pytest.mark.parametrize(
     "version,flexes",
     [
-        ("1.3.0", None),  # trace.flexes needs format 1.4
-        ("1.4.0", {}),  # an empty map
-        ("1.4.0", {"cube": "cube/sheet"}),  # an object whose flex is not in the scene
-        ("1.4.0", {"lamp": "lamp/sheet"}),  # not a traced object
-        ("1.4.0", {"cloth": "towel/sheet"}),  # another object's prefix
-        ("1.4.0", ["cloth"]),
+        ("1.4.0", None),  # trace.flexes needs format 1.5
+        ("1.5.0", {}),  # an empty map
+        ("1.5.0", {"cube": "cube/sheet"}),  # an object whose flex is not in the scene
+        ("1.5.0", {"lamp": "lamp/sheet"}),  # not a traced object
+        ("1.5.0", {"cloth": "towel/sheet"}),  # another object's prefix
+        ("1.5.0", ["cloth"]),
     ],
 )
 def test_bad_flexes_refused(tmp_path, version, flexes):
