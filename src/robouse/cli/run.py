@@ -93,6 +93,19 @@ def _trial_opts(p: argparse.ArgumentParser, many: bool) -> None:
     p.add_argument(
         "--prior-learnings", help="markdown notes (e.g. from `robouse summarize`) appended to the instruction"
     )
+    p.add_argument(
+        "--plan-prefill",
+        metavar="DIR",
+        help="a plan-prefill trial: first the agent plans on a text-only export of the task, then the same "
+        "session executes it (claude-code, program and antigravity-cli); DIR is "
+        + ("the task root of the text-only exports, one per task id" if many else "the text-only export's folder"),
+    )
+    p.add_argument(
+        "--plan-prefill-instruction",
+        default="",
+        metavar="TEXT",
+        help="with --plan-prefill: the message appended to the task's prompt when the session resumes to execute",
+    )
     _engine_opts(p)
 
 
@@ -280,7 +293,29 @@ def serve(a: argparse.Namespace) -> int:
     return 0
 
 
+def _plan_prefill_refusal(a: argparse.Namespace) -> int:
+    """2 with a message when the plan-prefill options do not go together, else 0."""
+    from ..runner.plan_prefill import EXECUTE_HARNESSES
+
+    if bool(a.plan_prefill) != bool(a.plan_prefill_instruction.strip()):
+        print("robouse: --plan-prefill and --plan-prefill-instruction go together", file=sys.stderr)
+        return 2
+    if a.plan_prefill and a.engine != "local":
+        print("robouse: --plan-prefill runs on the local engine only", file=sys.stderr)
+        return 2
+    if a.plan_prefill and a.harness not in EXECUTE_HARNESSES:
+        print(
+            f"robouse: --plan-prefill resumes the plan phase's session: use {' or '.join(EXECUTE_HARNESSES)}, "
+            f"not {a.harness}",
+            file=sys.stderr,
+        )
+        return 2
+    return 0
+
+
 def run(a: argparse.Namespace) -> int:
+    if rc := _plan_prefill_refusal(a):
+        return rc
     if a.engine == "benchflow":
         return _run_benchflow(a, [load_task(resolve_task_path(a.task))])
     if a.seeds:
@@ -309,6 +344,8 @@ def run(a: argparse.Namespace) -> int:
         reasoning_effort=a.reasoning_effort,
         robot_framing=a.robot_framing,
         max_turns=a.max_turns,
+        plan_prefill=load_task(resolve_task_path(a.plan_prefill)) if a.plan_prefill else None,
+        plan_prefill_instruction=a.plan_prefill_instruction,
     )
     print(json.dumps(res, indent=2))
     return 1 if res.get("exception") else 0  # the trial could not run to a result (reward 0 is a result)
@@ -317,6 +354,8 @@ def run(a: argparse.Namespace) -> int:
 def run_many(a: argparse.Namespace) -> int:
     from ..runner import parse_seeds, select_tasks
 
+    if rc := _plan_prefill_refusal(a):
+        return rc
     root = Path(a.tasks) if a.tasks else bundled_tasks_root()
     ids = _task_ids(a.task_list)
     if a.engine == "benchflow":
@@ -391,6 +430,8 @@ def run_many(a: argparse.Namespace) -> int:
         reasoning_effort=a.reasoning_effort,
         robot_framing=a.robot_framing,
         max_turns=a.max_turns,
+        plan_prefill=Path(a.plan_prefill) if a.plan_prefill else None,
+        plan_prefill_instruction=a.plan_prefill_instruction,
     )
     failed = sum(1 for r in results if r.get("exception"))
     if failed:

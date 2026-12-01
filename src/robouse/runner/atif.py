@@ -1713,6 +1713,9 @@ def _prompt(trial: Path, cfg: dict, harness: str) -> str:
     own = (cfg.get("harness_config") or {}).get("prompt")
     if isinstance(own, str) and own:  # a harness that words its own prompt records it (aspire)
         return own
+    sent = (cfg.get("plan_prefill") or {}).get("execute_prompt")
+    if isinstance(sent, str) and sent:  # a plan-prefill trial's execute phase: the message it resumed its session with
+        return sent
     instr = ""
     tp = cfg.get("task_path")
     if tp:
