@@ -79,6 +79,9 @@ EFFORT_ENV = "_ROBOUSE_REASONING_EFFORT"  # runner to builder; never in the agen
 # Codex has no such option: the runner enforces the same count through Codex's model-request hooks (turncap.py), or,
 # without them, approximately from its --json stream (recorded as not enforced)
 MAX_TURNS_ENV = "_ROBOUSE_MAX_TURNS"
+# a plan-prefill trial's execute phase (runner/plan_prefill.py): the Claude Code session of its plan phase, which the
+# agent resumes (Claude Code `--resume`, agy `--conversation`). Runner to builder only; never in the agent's environment
+RESUME_ENV = "_ROBOUSE_RESUME_SESSION"
 # what else sets Claude Code's effort or thinking: never inherited from the runner's shell, so a trial's effort is the
 # one its config.json records (Claude Code's default when none is given)
 CLAUDE_THINKING_VARS = (
@@ -125,6 +128,7 @@ def _claude_cmd(
     tools: str = CLAUDE_TOOLS,
     max_turns: int = 400,
     effort: str = "",
+    resume: str = "",
 ) -> list[str]:
     return [
         "claude",
@@ -141,6 +145,7 @@ def _claude_cmd(
         "--tools",
         tools,
         *(["--effort", effort] if effort else []),
+        *(["--resume", resume] if resume else []),
     ]
 
 
@@ -231,11 +236,14 @@ def _claude_code(
         max_turns = int(turns)
     prefix = frame_prompt(prefix, env.pop(ROBOT_FRAMING_ENV, "simulated"))
     effort = env.pop(EFFORT_ENV, "")
+    resume = env.pop(RESUME_ENV, "")
     for k in CLAUDE_THINKING_VARS:
         env.pop(k, None)
     if model and (ref := _via_gateway("claude-code", model)) is not None:
         if effort:
             raise ValueError("--reasoning-effort applies to Claude models on Claude Code's own login only")
+        if resume:
+            raise ValueError("a plan-prefill trial resumes Claude models on Claude Code's own login only")
         home = credentials.clean_claude_home(workspace)
         gw = _gateway(ref, env, GATEWAY_PROTOCOLS["claude-code"])
         env.update(
@@ -255,7 +263,7 @@ def _claude_code(
     m = (model or "claude-sonnet-5").removeprefix("anthropic/")
     env.update(credentials.claude_auth())
     env["CLAUDE_CONFIG_DIR"] = credentials.clean_claude_home(workspace)
-    return Launch(_claude_cmd(prompt, m, prefix, tools, max_turns, effort), env, notes={"model": m})
+    return Launch(_claude_cmd(prompt, m, prefix, tools, max_turns, effort, resume), env, notes={"model": m})
 
 
 def _codex(model, prompt, workspace, task, env, prefix: str = PROMPT_PREFIX) -> Launch:
@@ -602,8 +610,12 @@ def build(harness: str, model: str, prompt: str, workspace: Path, task, base_env
             if isinstance(launch.config.get("prompt"), str):
                 if not launch.config["prompt"].startswith("You are controlling a real robot."):
                     launch.config["prompt"] = frame_prompt(launch.config["prompt"], framing)
-    for k in (*PRIVATE_ENV, EFFORT_ENV, ROBOT_FRAMING_ENV, MAX_TURNS_ENV):  # never in the agent's environment
+    for k in (*PRIVATE_ENV, EFFORT_ENV, ROBOT_FRAMING_ENV, MAX_TURNS_ENV, RESUME_ENV):  # never in the agent's env
         launch.env.pop(k, None)
+    if resume := base_env.get(RESUME_ENV):  # a plan-prefill execute phase: the agent continues the plan's session
+        resumed = _flag(launch.cmd, "--resume") or _flag(launch.cmd, "--conversation") or launch.config.get("resume")
+        if resumed != resume:
+            raise RuntimeError(f"{harness} did not resume the plan phase's session")
     if turns := base_env.get(MAX_TURNS_ENV):
         check_max_turns(harness, launch, int(turns))
     # a harness whose top process is a driver (program) records the effort it passed to its agent in its config
@@ -666,6 +678,16 @@ def prompt_to_stdin(cmd: list[str]) -> tuple[list[str], str | None]:
     if i + 1 >= len(cmd) or str(cmd[i + 1]).startswith("--"):
         return cmd, None
     return [*cmd[: i + 1], *cmd[i + 2 :]], str(cmd[i + 1])
+
+
+def claude_prompt(cmd: list[str], programs: tuple[str, ...] = ("claude", "agy")) -> str | None:
+    """The `-p` prompt argument of the Claude Code (or agy) command inside `cmd` (bare, behind agy's terminal driver, or
+    wrapped in the sandbox), or None."""
+    i = next((j for j, a in enumerate(cmd) if Path(str(a)).name in programs), None)
+    if i is None or "-p" not in cmd[i:]:
+        return None
+    k = cmd.index("-p", i)
+    return None if k + 1 >= len(cmd) or str(cmd[k + 1]).startswith("--") else str(cmd[k + 1])
 
 
 def _flag(cmd: list[str], name: str) -> str | None:
