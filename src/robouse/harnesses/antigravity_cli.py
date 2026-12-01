@@ -52,6 +52,14 @@ stderr, ends it once it has printed its result, and
 stops it after ROBOUSE_AGY_STALL_S seconds (default 900; 0 turns it off) without any output.
 
 The trajectory is agy's stream-json output (agent/stdout.jsonl), converted by runner/atif.py.
+
+Resuming (a plan-prefill execute phase, runner/plan_prefill.py): agy keeps its conversations in the trial's home
+(.gemini/antigravity-cli/conversations/<id>.db and brain/<id>/). With the runner's RESUME_ENV set, `build` keeps that
+home, copies the login files into it afresh (refreshed and verified as for any trial), rewrites the settings, config,
+hooks and driver, starts a new hook log, and adds `--conversation <id>`: the explicit conversation, never agy's "most
+recent" (`--continue`). agy numbers the model requests of each invocation from 0 (`invocationNum`), so the
+PreInvocation hook caps the resumed invocation at the turns the runner gives it; its result's `num_turns` counts the
+whole conversation. The driver's no-output watchdog (ROBOUSE_AGY_STALL_S) is per invocation.
 """
 
 from __future__ import annotations
@@ -405,10 +413,11 @@ def verify_account(environ=None, online: bool = True, home: Path | None = None) 
     return home, how
 
 
-def trial_home(workspace: Path, login: Path) -> Path:
-    """A fresh per-trial agy home inside the workspace, holding a private copy of the login files only."""
+def trial_home(workspace: Path, login: Path, keep: bool = False) -> Path:
+    """A fresh per-trial agy home inside the workspace, holding a private copy of the login files only. `keep`: the
+    trial's existing home (and the conversations in it) is kept and only its login copy is replaced."""
     home = Path(workspace) / ".robouse" / "agy-home"
-    if home.exists():
+    if home.exists() and not keep:
         shutil.rmtree(home)
     for rel in (TOKEN, SCOPE):
         src = login / rel
@@ -449,10 +458,10 @@ def refresh_login(home: Path, exe: str, environ=None, timeout: float = REFRESH_T
     return "" if out.returncode == 0 else f"`agy models` exited with code {out.returncode}"
 
 
-def fresh_login(workspace: Path, exe: str, online: bool = True) -> tuple[Path, str]:
+def fresh_login(workspace: Path, exe: str, online: bool = True, keep: bool = False) -> tuple[Path, str]:
     """(a trial home holding a private, refreshed copy of the designated login, how its account was verified). The copy
-    is removed again when the account check refuses it."""
-    home = trial_home(workspace, login_home())
+    is removed again when the account check refuses it. `keep`: reuse the trial's home (trial_home)."""
+    home = trial_home(workspace, login_home(), keep=keep)
     why = refresh_login(home, exe) if online else ""
     try:
         _, how = verify_account(online=online, home=home)
@@ -608,13 +617,14 @@ def agy_version(exe: str) -> str | None:
 
 def _write(path: Path, text: str, mode: int = 0o644) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
+    path.unlink(missing_ok=True)  # a resumed trial's home holds the earlier, read-only copy
     path.write_text(text)
     path.chmod(mode)
     return path
 
 
 def build(model, prompt, workspace: Path, task, env: dict):
-    from . import EFFORT_ENV, MAX_TURNS_ENV, PROMPT_PREFIX, Launch, models
+    from . import EFFORT_ENV, MAX_TURNS_ENV, PROMPT_PREFIX, RESUME_ENV, Launch, models
 
     ref = models.resolve("antigravity-cli", model or models.DEFAULT_MODELS["antigravity-cli"])
     if ref.provider != "antigravity":
@@ -628,7 +638,8 @@ def build(model, prompt, workspace: Path, task, env: dict):
     login = login_home()
     if not os.environ.get(ACCOUNT_VAR, "").strip():
         verify_account()  # the missing-account message, before anything is copied
-    home, how = fresh_login(workspace, exe)
+    resume = env.pop(RESUME_ENV, "")
+    home, how = fresh_login(workspace, exe, keep=bool(resume))
     turns = env.pop(MAX_TURNS_ENV, "")
     effort = env.pop(EFFORT_ENV, "")
     for k in list(env):
@@ -641,7 +652,7 @@ def build(model, prompt, workspace: Path, task, env: dict):
     hook = _write(home / "robouse-hook.py", HOOK_SOURCE)
     driver = _write(home / "robouse-agy-driver.py", DRIVER_SOURCE)
     log = home / HOOK_LOG
-    log.touch()
+    log.write_text("")  # this invocation's own log (a resumed trial's earlier one was collected with its phase)
     cap = int(turns) if turns else 0
     hooks = _write(gem / "config" / "hooks.json", json.dumps(hooks_json(hook, cap, log, home), indent=2))
     # the workspace's own agy customization folders, empty and read-only: the agent cannot add hooks, MCP servers or
@@ -681,6 +692,8 @@ def build(model, prompt, workspace: Path, task, env: dict):
     ]
     if effort:
         cmd += ["--effort", effort]
+    if resume:  # the plan-prefill execute phase: this conversation, by id, never the most recent one
+        cmd += ["--conversation", resume]
     tc = AgyTurnCap(cap, log) if cap else None
     launch = Launch(
         cmd,
@@ -688,7 +701,7 @@ def build(model, prompt, workspace: Path, task, env: dict):
         notes={"model": ref.bare, "agy_version": agy_version(exe), "account_verified_by": how},
         deny=[login / ".gemini", login / ".config" / "antigravity"],
         read_only=[settings, config, mcp, hook, driver, hooks, *custom],
-        config={"agent": "antigravity-cli", "effort": effort or None},
+        config={"agent": "antigravity-cli", "effort": effort or None, **({"resume": resume} if resume else {})},
         turn_cap=tc,
     )
     if tc is not None:

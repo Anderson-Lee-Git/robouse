@@ -129,12 +129,22 @@ def run_many(
     reasoning_effort: str | None = None,
     robot_framing: str = "simulated",
     max_turns: int | None = None,
+    plan_prefill: Path | None = None,
+    plan_prefill_instruction: str = "",
 ) -> list[dict]:
     from ..harnesses import robot_framing_refusal
 
     if why := robot_framing_refusal(harness, robot_framing):
         raise ValueError(why)
     tasks = select_tasks(root, filt, ids, include, exclude, limit, sample, sample_seed, mode)
+    # a plan-prefill job: each task's plan phase runs the text-only export of the same id under `plan_prefill`
+    plans: dict = {}
+    if plan_prefill is not None:
+        plans = {
+            t.id: t for t in select_tasks(Path(plan_prefill), "", [t.id for t in tasks], None, None, 0, 0, 0, None)
+        }
+        if missing := sorted(t.id for t in tasks if t.id not in plans):
+            raise ValueError(f"--plan-prefill: {plan_prefill} has no plan task for {', '.join(missing)}")
     if concurrency > 1 and any(t.spec.get("backend") == "real" and _live(t.spec) for t in tasks):
         # one live robot, one trial at a time (a rig from --rig or ROBOUSE_RIG): a stop must hold every later trial
         print("robouse: live-robot trials run one at a time (--concurrency is ignored)", file=sys.stderr, flush=True)
@@ -181,6 +191,11 @@ def run_many(
                 "prior_learnings": prior_learnings,
                 "interface": interface,
                 "reasoning_effort": reasoning_effort,
+                **(
+                    {"plan_prefill": {"plan_tasks": str(plan_prefill), "instruction": plan_prefill_instruction}}
+                    if plan_prefill is not None
+                    else {}
+                ),
                 "started_at": now(),
             },
             indent=2,
@@ -222,6 +237,8 @@ def run_many(
                     reasoning_effort=reasoning_effort,
                     robot_framing=robot_framing,
                     max_turns=max_turns,
+                    plan_prefill=plans.get(t.id),
+                    plan_prefill_instruction=plan_prefill_instruction,
                 )
                 if not r["exception"] or live:  # a live robot is never retried blind: a failed trial holds the batch
                     break
