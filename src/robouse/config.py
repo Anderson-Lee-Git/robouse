@@ -167,6 +167,12 @@ ENV: dict[str, str] = {
     "ROBOUSE_KINEX_NODE": "Node 22.19 or newer that runs a bin/kinex.mjs launcher (default: `node` on PATH)",
     "ROBOUSE_KINEX_VENV": "the Python environment Kinex's tools and drivers run in, with Kinex's runtime packages "
     "(default <cache>/kinex-venv, which agents can read but not change)",
+    "ROBOUSE_AGY_HOME": "the home folder under which you signed in to Antigravity CLI (`HOME=<it> agy`, once): the "
+    "`antigravity-cli` harness copies that Google Account login into each trial; agents never see the folder",
+    "ROBOUSE_AGY_ACCOUNT": "the Google Account the ROBOUSE_AGY_HOME login must be; a trial refuses any other",
+    "ROBOUSE_AGY_BIN": "the agy executable for the `antigravity-cli` harness (default: `agy` on PATH)",
+    "ROBOUSE_AGY_STALL_S": "seconds without any output after which the `antigravity-cli` harness stops agy as hung "
+    "(default 900; 0: never)",
     "ROBOUSE_SHOW_HARNESS_URL": "OpenAI-compatible server (base URL ending in /v1) of a self-hosted model for the "
     "`show-harness` harness, e.g. vLLM serving a Show-Harness adapter",
     "ROBOUSE_SHOW_HARNESS_TOKEN": "token for that server: a bearer token, or sent under the overrides' `token_header`",
@@ -254,6 +260,10 @@ PUBLIC = frozenset(
         "ROBOUSE_KINEX",
         "ROBOUSE_KINEX_NODE",
         "ROBOUSE_KINEX_VENV",
+        "ROBOUSE_AGY_HOME",
+        "ROBOUSE_AGY_ACCOUNT",
+        "ROBOUSE_AGY_BIN",
+        "ROBOUSE_AGY_STALL_S",
         "ROBOUSE_SHOW_HARNESS_URL",
         "ROBOUSE_SHOW_HARNESS_TOKEN",
         "ROBOUSE_SHOW_HARNESS_CONFIG",

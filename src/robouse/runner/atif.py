@@ -553,6 +553,285 @@ def _gemini_final(meta: dict) -> dict | None:
 
 
 # ---------------------------------------------------------------------------------------------
+# Antigravity CLI stream-json (`agy -p --output-format stream-json`). Each line names its type in `event` and carries
+# its fields in an object under that name ({"event": "step_update", "step_update": {...}}; flat lines, as older builds
+# and stand-ins write, are read too: harnesses.antigravity_cli.flat_event):
+#   init         model, cwd, tools, permission_mode (and the conversation_id)
+#   step_update  one update of one step of the conversation (conversation_id, step_index), state ACTIVE then DONE or
+#                ERROR, by step_type:
+#                  user_input      the prompt (agy 1.5.20 sends no text for it: the trial's prompt is used instead)
+#                  agent_response  one model request: its text in `text_delta` pieces over the ACTIVE and DONE updates,
+#                                  its token usage and duration on DONE
+#                  tool            a tool call (tool_name; tool_info {name, parameters, output, error}), which the
+#                                  agent_response before it asked for
+#                  subagent        a subagent call (tool_name invoke_subagent; subagent_info)
+#   result       status, response (the final answer), duration_seconds, num_turns, usage, error
+# The harness's pseudo-terminal driver stamps each line with `robouse_t` (epoch seconds), so a tool call spans its first
+# update to its last and robo requests are placed in the calls by time (_align_by_call_times).
+# One agent step per agent_response, holding its text, its usage and the tool and subagent calls that follow it. Any
+# other step type or event becomes a step of its own with its fields, so nothing agy reports is lost.
+
+AGY_RUNNING = ("ACTIVE", "PENDING", "RUNNING", "WAITING", "")
+AGY_EXIT_RE = re.compile(r"Command exited with code (-?\d+)")
+AGY_PATH_ARGS = ("AbsolutePath", "Path", "FilePath", "file_path", "path", "TargetFile")
+
+
+def _agy_epoch(ev: dict) -> float | None:
+    t = ev.get("robouse_t")
+    return float(t) if _finite(t) else None
+
+
+def _agy_text(x: Any) -> str:
+    if x is None:
+        return ""
+    return (x if isinstance(x, str) else json.dumps(x, ensure_ascii=False)).replace("\r\n", "\n")
+
+
+def _agy_brief(d: dict) -> str:
+    keep = {k: v for k, v in d.items() if k not in ("event", "robouse_t", "conversation_id")}
+    return _clip(json.dumps(keep, ensure_ascii=False))
+
+
+def _parse_agy(events: list[dict], trial: Path) -> tuple[list[dict], dict]:
+    from ..harnesses.antigravity_cli import flat_event
+
+    steps: list[dict] = []
+    meta: dict[str, Any] = {"events": len(events), "usage": [], "step_types": {}}
+    by_key: dict[tuple, dict] = {}  # (conversation, step_index) -> its step (agent, user, other) or call
+    cur: dict | None = None  # the latest agent step: tool calls after it are its own
+
+    def agent(epoch: float | None) -> dict:
+        nonlocal cur
+        if cur is None:
+            cur = _step("agent", epoch=epoch)
+            steps.append(cur)
+        return cur
+
+    for raw in events:
+        ev = flat_event(raw)
+        et = ev.get("event")
+        epoch = _agy_epoch(ev)
+        if et == "init":
+            meta.update({k: ev.get(k) for k in ("model", "cwd", "permission_mode", "tools") if ev.get(k)})
+            if ev.get("conversation_id"):
+                meta["session_id"] = ev["conversation_id"]
+            continue
+        if et == "result":
+            meta["result"] = {
+                k: ev.get(k)
+                for k in ("status", "error", "usage", "num_turns", "duration_seconds", "finished_reason")
+                if ev.get(k) is not None
+            }
+            if isinstance(ev.get("response"), str) and ev["response"]:
+                meta["result"]["result"] = ev["response"]
+            if ev.get("status") not in (None, "SUCCESS"):
+                err = ev.get("error")
+                text = (err.get("message") if isinstance(err, dict) else err) or ev.get("finished_reason") or ""
+                steps.append(_step("system", _clip(f"[result: {ev.get('status')}] {text}".strip()), epoch=epoch))
+            continue
+        if et != "step_update":
+            steps.append(_step("system", f"[agy {et or 'event'}] {_agy_brief(ev)}", epoch=epoch))
+            continue
+        kind = str(ev.get("step_type") or "")
+        state = str(ev.get("state") or "")
+        meta["step_types"][kind] = meta["step_types"].get(kind, 0) + (state not in AGY_RUNNING)
+        key = (ev.get("conversation_id"), ev.get("step_index"))
+        delta = ev.get("text_delta") if isinstance(ev.get("text_delta"), str) else ""
+        think = next((ev[k] for k in ("thinking_delta", "thinking") if isinstance(ev.get(k), str)), "")
+        done = state not in AGY_RUNNING
+        if kind == "user_input":
+            st = by_key.get(key)
+            if st is None:
+                st = by_key[key] = _step("user", epoch=epoch)
+                st["_agy_user"] = True
+                steps.append(st)
+            st["message"] += delta or (ev.get("text") if isinstance(ev.get("text"), str) else "")
+            cur = None
+        elif kind == "agent_response":
+            st = by_key.get(key)
+            if st is None:
+                st = by_key[key] = cur = _step("agent", epoch=epoch)
+                steps.append(st)
+            st["message"] += delta
+            if think:
+                st["reasoning"] = (st["reasoning"] or "") + think
+            u = ev.get("usage")
+            if done and isinstance(u, dict):
+                meta["usage"].append(u)
+                cached = int(u.get("cache_read_tokens") or 0)
+                st["metrics"] = {
+                    "prompt_tokens": int(u.get("input_tokens") or 0) + cached,
+                    "completion_tokens": int(u.get("output_tokens") or 0) + int(u.get("thinking_tokens") or 0),
+                    "cached_tokens": cached,
+                }
+                if u.get("thinking_tokens"):
+                    st["extra"]["thinking_tokens"] = int(u["thinking_tokens"])
+            if done and _finite(ev.get("duration_seconds")):
+                st["extra"]["duration_s"] = round(float(ev["duration_seconds"]), 3)
+            if isinstance(ev.get("error"), (dict, str)) or state == "ERROR":
+                st["extra"]["error"] = ev.get("error") or state
+        elif kind in ("tool", "subagent") or isinstance(ev.get("tool_info"), dict):
+            info = ev.get("tool_info") if isinstance(ev.get("tool_info"), dict) else {}
+            sub = ev.get("subagent_info") if isinstance(ev.get("subagent_info"), dict) else None
+            name = str(info.get("name") or ev.get("tool_name") or kind or "tool")
+            if sub is not None:
+                params = sub
+            elif isinstance(info.get("parameters"), dict):
+                params = info["parameters"]
+            elif "parameters" in info:
+                params = {"input": info["parameters"]}
+            else:
+                params = {}
+            c = by_key.get(key)
+            if c is None:
+                c = by_key[key] = _call(f"step-{key[1]}", name, dict(params))
+                c["epoch_start"] = epoch
+                c["agy_step_type"] = kind
+                agent(epoch)["calls"].append(c)
+            elif params and not c["args"]:
+                c["args"] = dict(params)
+            elif sub is not None and done and params and params != c["args"]:
+                c["subagent_result"] = params  # the subagents' state when the call ended
+            cmd = c["args"].get("CommandLine") if name == "run_command" else None
+            if isinstance(cmd, str):
+                c["command"] = cmd
+            # agy cuts a long parameter in the stream to about 500 characters ending in "…"
+            if any(_agy_cut(v) for v in c["args"].values()):
+                c["args_truncated"] = True
+            err = info.get("error") if info.get("error") is not None else ev.get("error")
+            if info.get("output") is not None:
+                c["output"] = _agy_text(info["output"])
+            if err is not None:
+                msg = err.get("message") if isinstance(err, dict) else err
+                c["output"] = "\n".join(x for x in (c["output"], _agy_text(msg or err)) if x)
+                c["is_error"] = True
+            if done:
+                c["epoch_end"] = epoch
+                if state == "ERROR":
+                    c["is_error"] = True
+                elif c["is_error"] is None:
+                    c["is_error"] = False
+                if c["output"] is None:
+                    said = _agy_text(c["subagent_result"]) if c.get("subagent_result") else ""
+                    if state == "ERROR":
+                        said = f"[{name} ended in state ERROR without a message] {said}".strip()
+                    c["output"] = said
+                if _finite(ev.get("duration_seconds")):
+                    c["duration_s"] = round(float(ev["duration_seconds"]), 3)
+                m = AGY_EXIT_RE.search(c["output"] or "") if c["command"] else None
+                if m:
+                    c["exit_code"] = int(m.group(1))
+                    c["is_error"] = c["is_error"] or c["exit_code"] != 0
+                path = next((c["args"][k] for k in AGY_PATH_ARGS if isinstance(c["args"].get(k), str)), "")
+                base = os.path.basename(path)
+                if not c["is_error"] and base.lower().endswith((".png", ".jpg", ".jpeg")):
+                    if (trial / "artifacts" / "observations" / base).is_file():
+                        c["image_paths"] = [f"../artifacts/observations/{base}"]
+                    elif not c["output"]:
+                        # an image the agent made itself (a crop, say): agy shows it to the model but streams no output
+                        c["output"] = f"[image {path}, shown to the model; not kept with the trial]"
+        else:
+            # a step type this converter does not know: kept, with everything its latest update says
+            st = by_key.get(key)
+            if st is None:
+                st = by_key[key] = _step("system", epoch=epoch)
+                steps.append(st)
+            st["message"] = f"[agy step {kind or '?'} {state}] {_agy_brief(ev)}"
+    for st in steps:
+        if st["source"] in ("agent", "user"):
+            st["message"] = _clip(st["message"], MSG_LIMIT)
+    # agy sends no text for the prompt: an empty user step is dropped, and the trial's own prompt goes first instead
+    steps = [st for st in steps if not (st.pop("_agy_user", False) and not st["message"].strip())]
+    meta["step_types"] = {k: v for k, v in meta["step_types"].items() if v}
+    meta["full_arguments"] = _agy_full_args([c for st in steps for c in st.get("calls", [])], trial)
+    return steps, meta
+
+
+def _agy_cut(v: Any) -> bool:
+    return isinstance(v, str) and len(v) >= 400 and v.endswith("\u2026")
+
+
+def _agy_full_args(calls: list[dict], trial: Path) -> int | None:
+    """Put back the arguments agy's stream cut short, from the PreToolUse hook's records of the same calls (the
+    trial's agent/robouse-hooks.jsonl), which hold them whole; the number put back, or None without the log. The
+    stream names no call id: a call takes the next record of its tool whose arguments agree with the stream's, a cut
+    one where the whole value starts as the stream's does. A call none agrees with keeps `args_truncated`."""
+    from ..harnesses.antigravity_cli import HOOK_LOG
+
+    try:
+        lines = (trial / "agent" / HOOK_LOG).read_text().splitlines()
+    except OSError:
+        return None
+    recs: dict[str, list[dict]] = {}
+    for line in lines:
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(r, dict) and r.get("event") == "PreToolUse" and isinstance(r.get("args"), dict):
+            recs.setdefault(str(r.get("tool") or ""), []).append(r["args"])
+
+    def agrees(mine: dict, whole: dict) -> bool:
+        shared = [k for k in mine if k in whole]
+        for k in shared:
+            v, w = mine[k], whole[k]
+            if _agy_cut(v):
+                if not (isinstance(w, str) and w.startswith(v[:-1].rstrip())):
+                    return False
+            elif v != w and str(v) != str(w):
+                return False
+        return bool(shared) or not mine
+
+    pos: dict[str, int] = {}
+    restored = 0
+    for c in calls:
+        if c.get("agy_step_type") != "tool":
+            continue
+        mine, queue = recs.get(c["name"], []), pos.get(c["name"], 0)
+        j = next((j for j in range(queue, len(mine)) if agrees(c["args"], mine[j])), None)
+        if j is None:
+            continue
+        pos[c["name"]] = j + 1
+        if not c.get("args_truncated"):
+            continue
+        whole = mine[j]
+        for k, v in list(c["args"].items()):
+            if _agy_cut(v) and isinstance(whole.get(k), str):
+                c["args"][k] = whole[k]
+        if c["name"] == "run_command" and isinstance(c["args"].get("CommandLine"), str):
+            c["command"] = c["args"]["CommandLine"]
+        if not any(_agy_cut(v) for v in c["args"].values()):
+            c.pop("args_truncated", None)
+            restored += 1
+    return restored
+
+
+def _agy_final(meta: dict) -> dict | None:
+    usage = (meta.get("result") or {}).get("usage") or {}
+    if (not isinstance(usage, dict) or not usage) and meta.get("usage"):
+        # no final result (agy was stopped): the sum of each model request's own usage
+        usage = {
+            k: sum(int((u or {}).get(k) or 0) for u in meta["usage"])
+            for k in ("input_tokens", "output_tokens", "thinking_tokens", "cache_read_tokens")
+        }
+        meta.setdefault("result", {})
+    if not isinstance(usage, dict) or not usage:
+        return None
+    n = lambda k: int(usage.get(k) or 0)
+    return {
+        # agy's input_tokens leaves out the cached part (total_tokens = input + output); the prompt is both
+        "total_prompt_tokens": n("input_tokens") + n("cache_read_tokens"),
+        "total_completion_tokens": n("output_tokens") + n("thinking_tokens"),
+        "total_cached_tokens": n("cache_read_tokens"),
+        "extra": {
+            "output_tokens": n("output_tokens"),
+            "thinking_tokens": n("thinking_tokens"),
+            **{k: meta["result"][k] for k in ("num_turns", "duration_seconds") if k in meta["result"]},
+        },
+    }
+
+
+# ---------------------------------------------------------------------------------------------
 # mini-swe-agent (mini_traj.json, trajectory_format mini-swe-agent-1.x)
 
 
@@ -1324,7 +1603,9 @@ def _align_by_call_times(
             owner.setdefault(inside[0], []).append(j)
         else:
             bad = sum(
-                unexplained(calls[i]["command"], [trace[j].get("req") or {} for j in js]) for i, js in owner.items()
+                unexplained(calls[i]["command"], [trace[j].get("req") or {} for j in js])
+                for i, js in owner.items()
+                if not calls[i].get("args_truncated")  # the transcript cut the command short: it cannot be checked
             )
             dist = 0.0 if anchor is None or lo <= anchor <= hi else min(abs(anchor - lo), abs(anchor - hi))
             if best is None or (bad, dist) < best[0]:
@@ -1492,6 +1773,8 @@ def _to_atif_step(sid: int, st: dict, default_model: str | None) -> dict:
                     ex["exit_code"] = c["exit_code"]
                 if c.get("trace"):
                     ex["robo_requests"] = len(c["trace"])
+                if c.get("args_truncated"):
+                    ex["arguments_truncated"] = True
                 if ex:
                     r["extra"] = ex
                 results.append(r)
@@ -1571,6 +1854,16 @@ def build(trial: Path, harness: str | None = None) -> tuple[dict, dict]:
             elif harness == "gemini-cli":
                 steps, meta = _parse_gemini(events, trial)
                 fm = _gemini_final(meta)
+            elif harness == "antigravity-cli":
+                steps, meta = _parse_agy(events, trial)
+                fm = _agy_final(meta)
+                cut = sum(1 for st in steps for c in st.get("calls", []) if c.get("args_truncated"))
+                if cut:
+                    notes.append(
+                        f"{cut} tool call(s) have arguments agy's stream cut short (arguments_truncated)"
+                        + ("; agent/robouse-hooks.jsonl is missing" if meta.get("full_arguments") is None else "")
+                        + "."
+                    )
             else:
                 steps, meta = [], {}
             if not events:
@@ -1830,6 +2123,8 @@ def _source_name(trial: Path, harness: str) -> str:
             if harness.startswith("claude-code")
             else "Gemini CLI stream-json"
             if harness == "gemini-cli"
+            else "Antigravity CLI stream-json"
+            if harness == "antigravity-cli"
             else "raw output"
         )
         + ")"

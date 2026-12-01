@@ -177,6 +177,7 @@ LLM_HARNESSES = (
     "claude-code",
     "codex",
     "gemini-cli",
+    "antigravity-cli",
     "mini-swe-agent",
     "dimcode",
     "kinex",
@@ -248,6 +249,11 @@ def image_input_plan(harness: str, model: str) -> dict:
 
         if why := refusal(ref):
             raise ValueError(why)
+    if canon == "antigravity-cli" and ref.provider != "antigravity":
+        raise ValueError(
+            f"antigravity-cli runs only the models of the Antigravity subscription (a bare id such as "
+            f"{models.DEFAULT_MODELS['antigravity-cli']}, or antigravity/<id>), not {ref.id}"
+        )
     accepts = models.accepts_images(ref)
     plan = {"harness": name, "model": ref.id if models.split(mid)[0] else mid, "accepts_images": accepts}
     if canon in models.NO_IMAGE_HARNESSES:
@@ -357,6 +363,7 @@ RUNNER_ONLY_PREFIXES = (
     "ROBOUSE_STATE_TRACE",
     "ROBOUSE_MENAGERIE_ASSETS",
     "ROBOUSE_CHEMLAB_ASSETS",
+    "ROBOUSE_AGY_",  # the designated Antigravity CLI login and its account (the harness reads them from the runner)
 )
 
 
@@ -453,10 +460,16 @@ def interrupt_all() -> None:
             pass
 
 
-# Harnesses whose program ends its output with a result event of its own when it stops by itself (Claude Code's and
-# Gemini CLI's stream-json): the (type, subtype) of the init event that starts that stream, and whether the result
-# names the init event's session (Claude Code's does). Only their output is read for an error result.
-RESULT_EVENT_HARNESSES = {"claude-code": (("system", "init"), True), "gemini-cli": (("init", None), False)}
+# Harnesses whose program ends its output with a result event of its own when it stops by itself (Claude Code's,
+# Gemini CLI's and agy's stream-json): the (type, subtype) of the init event that starts that stream, and whether the
+# result names the init event's session (Claude Code's does). Only their output is read for an error result. agy names
+# an event's type in `event`, the others in `type` (EVENT_KEY).
+RESULT_EVENT_HARNESSES = {
+    "claude-code": (("system", "init"), True),
+    "gemini-cli": (("init", None), False),
+    "antigravity-cli": (("init", None), False),
+}
+EVENT_KEY = {"antigravity-cli": "event"}
 
 
 def _final_result(tdir: Path, harness: str) -> dict | None:
@@ -478,11 +491,12 @@ def _final_result(tdir: Path, harness: str) -> dict | None:
         except ValueError:
             ev = None
         events.append(ev if isinstance(ev, dict) else None)
-    results = [ev for ev in events if ev is not None and ev.get("type") == "result"]
+    key = EVENT_KEY.get(harness, "type")
+    results = [ev for ev in events if ev is not None and ev.get(key) == "result"]
     if len(results) != 1 or events[-1] is not results[0]:
         return None
     kind, same_session = RESULT_EVENT_HARNESSES[harness]
-    init = next((ev for ev in events if ev is not None and (ev.get("type"), ev.get("subtype")) == kind), None)
+    init = next((ev for ev in events if ev is not None and (ev.get(key), ev.get("subtype")) == kind), None)
     if init is None:
         return None
     if same_session and (not init.get("session_id") or init.get("session_id") != results[0].get("session_id")):
@@ -492,7 +506,16 @@ def _final_result(tdir: Path, harness: str) -> dict | None:
 
 def _result_error(harness: str, final: dict) -> str:
     """The error a harness's own final result event reports (_final_result), or "": Claude Code's is_error, Gemini CLI's
-    status "error"."""
+    status "error", agy's any status but SUCCESS."""
+    if harness == "antigravity-cli":
+        from ..harnesses.antigravity_cli import flat_event
+
+        final = flat_event(final)
+        if final.get("status") == "SUCCESS":
+            return ""
+        err = final.get("error")
+        text = (err.get("message") if isinstance(err, dict) else err) or final.get("finished_reason")
+        return clip(str(text or f"status {final.get('status')}"), 300)
     if harness == "gemini-cli":
         if final.get("status") != "error":
             return ""
@@ -881,8 +904,9 @@ def run_trial(
         shutil.copy(f, tdir / "artifacts" / "observations" / f.name)
     if harness.startswith("mini-swe-agent") and (ws / ".robouse" / "mini_traj.json").exists():
         shutil.copy(ws / ".robouse" / "mini_traj.json", tdir / "agent" / "mini_traj.json")
-    for src, dst in (launch.notes.get("collect") or []) if launch else []:  # a harness's own transcript
-        found = sorted((ws / ".robouse" / src).rglob("*.jsonl"), key=lambda f: f.stat().st_mtime)
+    for src, dst in (launch.notes.get("collect") or []) if launch else []:  # a harness's own transcript or log
+        where = ws / ".robouse" / src
+        found = [where] if where.is_file() else sorted(where.rglob("*.jsonl"), key=lambda f: f.stat().st_mtime)
         if found:
             shutil.copy(found[-1], tdir / dst)
 

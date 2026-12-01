@@ -12,8 +12,8 @@ agent is offered, not a security boundary: authority is the socket, which both i
 Harnesses: claude-code and codex (and their -glm variants) get a stdio MCP server in a per-trial config (Claude Code:
 `--mcp-config` with `--strict-mcp-config`; Codex: `-c mcp_servers.robo.*`). dimcode gets a streamable HTTP endpoint
 (harnesses/dimcode.py). oracle and noop send every request through a `robo mcp` server ($ROBOUSE_SEND_VIA=mcp).
-gemini-cli has an MCP client that Robo Use does not configure yet, and the other harnesses have none: they take cli
-only.
+gemini-cli and antigravity-cli have MCP clients that Robo Use does not configure (antigravity-cli's MCP tools are
+denied), and the other harnesses have none: they take cli only.
 """
 
 from __future__ import annotations

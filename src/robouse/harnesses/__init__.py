@@ -13,6 +13,9 @@ Harnesses
                          id through the gateway (a provider with a Responses endpoint)
   gemini-cli             Gemini CLI; model: a Gemini API model, bare or gemini/<id> (default gemini-4-argon), on its own
                          vendor with GEMINI_API_KEY, never through the gateway; see gemini_cli.py
+  antigravity-cli        Google's Antigravity CLI (agy) on the user's Google Account login (a subscription, never an
+                         API key); model: an Antigravity model, bare or antigravity/<id> (default gemini-4-neon); the
+                         designated login in $ROBOUSE_AGY_HOME and $ROBOUSE_AGY_ACCOUNT; see antigravity_cli.py
   mini-swe-agent         mini-swe-agent; model: a provider-prefixed id, always through the gateway (default
                          glm/glm-5.3: GLM-5.3 on the Z.ai Coding Plan)
   dimcode                Dimensional's dimcode (built on Pi); model: a provider-prefixed id, always through the
@@ -66,10 +69,10 @@ CODEX_WEB_SEARCH = 'web_search="disabled"'
 # reasoning effort (`--reasoning-effort`): Claude Code's `--effort` levels; only claude-code (and plugins that extend its
 # launch) take it, since a setting a harness ignored would be recorded as if it had applied
 EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
-EFFORT_HARNESSES = ("claude-code", "program")
+EFFORT_HARNESSES = ("claude-code", "program", "antigravity-cli")
 ROBOT_FRAMING_ENV = "_ROBOUSE_ROBOT_FRAMING"  # runner to builder only
 ROBOT_FRAMINGS = ("simulated", "real")
-ROBOT_FRAMING_HARNESSES = ("claude-code", "codex", "program", "program-codex")
+ROBOT_FRAMING_HARNESSES = ("claude-code", "codex", "program", "program-codex", "antigravity-cli")
 EFFORT_ENV = "_ROBOUSE_REASONING_EFFORT"  # runner to builder; never in the agent's environment
 # the agent turn cap (`--max-turns`, or the task's agent.max_turns): runner to builder; never in the agent's environment.
 # Claude Code enforces it (`--max-turns`, also as the inner agent of program and aspire, overriding their own caps);
@@ -464,6 +467,12 @@ def _gemini_cli(model, prompt, workspace, task, env) -> Launch:
     return gemini_cli.build(model, prompt, workspace, task, env)
 
 
+def _antigravity_cli(model, prompt, workspace, task, env) -> Launch:
+    from . import antigravity_cli
+
+    return antigravity_cli.build(model, prompt, workspace, task, env)
+
+
 def _kinex(model, prompt, workspace, task, env) -> Launch:
     from . import kinex
 
@@ -515,6 +524,7 @@ HARNESSES: dict[str, Builder] = {
     "claude-code": _claude_code,
     "codex": _codex,
     "gemini-cli": _gemini_cli,
+    "antigravity-cli": _antigravity_cli,
     "mini-swe-agent": _mini_swe_agent,
     "molmoact2": _molmoact2,
     "vla": _vla,
@@ -608,7 +618,8 @@ def check_max_turns(harness: str, launch: Launch, turns: int) -> None:
     `max_turns_method`, `max_turns_enforced`). Claude Code agents carry `--max-turns` (the top command, or a driver's
     `agent_cmd`); a Codex agent carries the runner's turn cap (`Launch.turn_cap`, turncap.py), enforced through Codex's
     model-request hooks or, without them, counted from its --json stream (not enforced: approximate, and the request
-    after the cap has been sent); anything else that runs an agent without the cap is refused."""
+    after the cap has been sent); an agy agent (antigravity-cli) carries it the same way, enforced by agy's
+    PreInvocation hook; anything else that runs an agent without the cap is refused."""
     from . import turncap
 
     top = Path(str(launch.cmd[0])).name if launch.cmd else ""
@@ -628,11 +639,18 @@ def check_max_turns(harness: str, launch: Launch, turns: int) -> None:
             raise RuntimeError(f"{harness} did not let Codex run the turn cap's hooks ({turncap.BYPASS_TRUST})")
         method = tc.method
         launch.config.update(turncap.describe(tc))
+    elif agent == "antigravity-cli":
+        from .antigravity_cli import METHOD
+
+        tc = launch.turn_cap
+        if tc is None or tc.cap != turns or passed is None or int(passed) != turns:
+            raise RuntimeError(f"{harness} did not give its agy agent the turn cap {turns}")
+        method = METHOD
     else:
         raise RuntimeError(f"{harness} cannot enforce an agent turn cap (--max-turns {turns})")
     launch.config["max_turns"] = turns
     launch.config["max_turns_method"] = method
-    launch.config["max_turns_enforced"] = method in ("claude-code --max-turns", turncap.METHOD_HOOKS)
+    launch.config["max_turns_enforced"] = method in ("claude-code --max-turns", turncap.METHOD_HOOKS, "agy-hooks")
 
 
 def prompt_to_stdin(cmd: list[str]) -> tuple[list[str], str | None]:
