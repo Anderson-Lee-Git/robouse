@@ -57,6 +57,7 @@ Leaving `robo` off the `PATH` states what the agent is offered; it is not a secu
 | `dimcode` | the HTTP transport at a random path, listed as dimcode's only MCP endpoint |
 | `oracle`, `noop` | every request goes through a `robo mcp` server |
 | `gemini-cli` | not wired yet: `cli` only |
+| `antigravity-cli` | not wired: `cli` only (agy's MCP tools are denied) |
 | `mini-swe-agent`, `show-harness`, `vla`, `molmoact2` | no MCP client: `cli` only |
 | `kinex` | `cli` only: the robot is also its Kinex devices ([Run agents and VLAs](run-agents.md#kinex)) |
 

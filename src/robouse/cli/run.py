@@ -15,8 +15,8 @@ from .. import config
 from ..tasks import Task, bundled_tasks_root, find_tasks, load_task, resolve_task_path
 
 HARNESS_HELP = (
-    "harness: oracle, noop, claude-code, codex, gemini-cli, mini-swe-agent, dimcode, kinex, show-harness, molmoact2, "
-    "vla, dream, jev, aspire, aspire-codex, program or program-codex; "
+    "harness: oracle, noop, claude-code, codex, gemini-cli, antigravity-cli, mini-swe-agent, dimcode, kinex, "
+    "show-harness, molmoact2, vla, dream, jev, aspire, aspire-codex, program or program-codex; "
     "--model takes a provider-prefixed id such as glm/glm-5.3 (https://robouse.ai/docs/harnesses/)"
 )
 RECORD_SIZE_HELP = (

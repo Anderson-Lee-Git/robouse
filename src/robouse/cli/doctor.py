@@ -122,6 +122,16 @@ def run() -> int:
     print("Harnesses")
     for h, exe in (("claude-code", "claude"), ("codex", "codex"), ("gemini-cli", "gemini")):
         print(f"  {_ok(shutil.which(exe) is not None)}{h} (`{exe}` on PATH)")
+    from ..harnesses import antigravity_cli as agy
+
+    try:
+        agy_ready = bool(agy.agy_exe()) and bool(agy.login_home()) and bool(config.env("ROBOUSE_AGY_ACCOUNT"))
+    except RuntimeError:
+        agy_ready = False
+    print(
+        f"  {_ok(agy_ready)}antigravity-cli (`agy` on PATH or ROBOUSE_AGY_BIN; a Google Account login under "
+        "ROBOUSE_AGY_HOME and ROBOUSE_AGY_ACCOUNT; check it: python -m robouse.harnesses.antigravity_cli)"
+    )
     from ..harnesses.gateway import litellm_exe
 
     llm = litellm_exe()  # where the gateway finds it: next to this Python (the llm extra), else on PATH

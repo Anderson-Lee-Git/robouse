@@ -4,6 +4,8 @@ never printed or written to a trial folder.
   claude-code   ANTHROPIC_API_KEY, else CLAUDE_CODE_OAUTH_TOKEN (from `claude setup-token`)
   codex         OPENAI_API_KEY, else a private copy of ~/.codex/auth.json (from `codex login`)
   gemini-cli    GEMINI_API_KEY (a Gemini API key; Gemini CLI's own Google login is not used)
+  antigravity-cli  the Google Account login under ROBOUSE_AGY_HOME, verified as ROBOUSE_AGY_ACCOUNT (a subscription;
+                API keys are refused; antigravity_cli.py)
 The optional pools (ROBOUSE_CLAUDE_TOKEN_FILE, ROBOUSE_CODEX_AUTH_DIR; robouse._maintainer) are used only when none of
 these is set. A provider-prefixed model's key (e.g. GLM_API_KEY for glm/glm-5.3) is not handled here: the model gateway
 reads it from the environment (gateway.py).
