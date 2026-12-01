@@ -74,11 +74,18 @@ def release() -> None:
 
 def _fluid_class(cfg):
     """The solver class of the configured contract: contract 1.2.0 runs the DFSPH step on the GPU; a GPU backend
-    whose pin names `boundary_min_spacing` (v2 on) thins its mesh boundary samples (gpu/thinning.py)."""
+    whose pin names `boundary_min_spacing` (v2 on) thins its mesh boundary samples (gpu/thinning.py); one whose pin
+    names `decoupled_rows: "exact"` (v3 on) also solves particles without fluid neighbours exactly and takes at least one conjugate-gradient iteration
+    (gpu/decoupled.py)."""
     if cfg.device == "gpu":
         from .gpu.solver import WarpFluid
 
-        if pin(cfg.backend).get("boundary_min_spacing") is not None:
+        pn = pin(cfg.backend)
+        if pn.get("decoupled_rows") == "exact":
+            from .gpu.decoupled import DecoupledWarpFluid
+
+            return DecoupledWarpFluid
+        if pn.get("boundary_min_spacing") is not None:
             from .gpu.thinning import ThinnedWarpFluid
 
             return ThinnedWarpFluid
@@ -219,6 +226,7 @@ class Extension:
             cfg.max_contacts,
             cfg.contact_tolerance_m,
             cfg.floor_friction,
+            cfg.crease_contacts,
         )
         key = self._key(bms, particles)
         f = _FLUID["fluid"]

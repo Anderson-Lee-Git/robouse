@@ -44,8 +44,12 @@ solver implements surface tension methods "none" and "jeske2023" without boundar
 backend under 1.0.0 or 1.1.0, or a CPU backend under 1.2.0, is refused: the contract names the device. The GPU
 backend id versions the numerics within 1.2.0: `warp-1.19.0-dfsph-cuda-f32-v1` samples mesh boundaries as the vendored
 sampler does (coincident samples stack at the pole of a revolved vessel and overflow the boundary neighbour list);
-`warp-1.19.0-dfsph-cuda-f32-v2` thins each mesh boundary's samples to a minimum spacing (gpu/thinning.py). Both stay
-loadable; a package names the one it was validated on.
+`warp-1.19.0-dfsph-cuda-f32-v2` thins each mesh boundary's samples to a minimum spacing (gpu/thinning.py);
+`warp-1.19.0-dfsph-cuda-f32-v3` is v2 whose implicit surface-tension and viscosity solves start every particle without
+fluid neighbours at its row's exact solution and always take at least one conjugate-gradient iteration
+(gpu/decoupled.py): under v1 and v2 a particle without fluid neighbours or in a weakly coupled droplet keeps its
+warm-start error, which the global residual test does not see before the first iteration, and re-adds the previous
+step's velocity change every step until the time step falls below dt_min. All stay loadable; a package names the one it was validated on.
 
 Sleep `containers_after_reset` (any contract) is `containers` armed at the end of the reset settling instead of at
 the extension's construction. `containers` takes its rest poses before the reset settling, so a container that settles
@@ -86,6 +90,20 @@ tilted one it starts only past its sliding angle, commonly some tens of degrees 
 or concrete, so the retention force is a sizeable fraction of its weight (m g sin 30 deg = 0.5 m g). A coefficient
 of 0.5 stops a drop moving at 1 m/s within v^2 / (2 mu g) = 0.1 m. A package without the key runs bit-identically to
 a robouse without it (the friction is skipped); a robouse without it refuses the key as an unknown domain field.
+
+Optional `domain.crease_contacts` (any contract; only `true`; absent = the newest-plane projection) changes how a
+particle's sequential static contacts in one SPH step combine. Without it each contact projects the remaining motion
+and the velocity onto the newest contact plane alone. In an acute crease of two boxes (a wedge whose faces' outward
+normals n1, n2 have n1 . n2 = -cos(a), opening angle a) the projection onto one face points back into the other, and
+each contact removes only a factor of about cos(a) of the inward motion: a particle pressed into a 20 degree crease
+(seen where a toilet bowl's tiled outer skin meets the box of its rear body) still moves inward after the sixteenth
+contact and raises "unresolved multiple static contacts". With it, the remaining motion and the velocity are projected
+onto the cone of every distinct plane the particle touched in the step (the three newest): a first contact is the
+same tangent-plane projection, in a crease the motion keeps only its component along the crease line, and in a
+corner it stops, so a crease resolves in two contacts and a corner in three. Contacts still remove inward motion
+only (zero restitution, no added tangential damping), and a step still in contact after max_contacts still raises.
+A package without the key runs bit-identically to a robouse without it; a robouse without it refuses the key as an
+unknown domain field.
 """
 
 from __future__ import annotations
@@ -100,6 +118,7 @@ GPU_CONTRACTS = ("1.2.0",)
 GPU_BACKENDS = (
     "warp-1.19.0-dfsph-cuda-f32-v1",
     "warp-1.19.0-dfsph-cuda-f32-v2",
+    "warp-1.19.0-dfsph-cuda-f32-v3",
 )  # backends/<id>.json, "device": "cuda"
 GPU_TENSION = ("none", "jeske2023")
 TENSION_METHODS = {"none": 0, "becker2007": 1, "akinci2013": 2, "he2014": 3, "jeske2023": 4}
@@ -281,6 +300,7 @@ class LiquidConfig:
     max_contacts: int = DEFAULT_MAX_CONTACTS  # opt-in domain.max_contacts; absent = 4
     contact_tolerance_m: float = 0.0  # opt-in domain.contact_tolerance_m; 0 is the exact shell contact test
     floor_friction: float = 0.0  # opt-in domain.floor_friction; 0 is no floor friction (step skipped)
+    crease_contacts: bool = False  # opt-in domain.crease_contacts; False is the newest-plane projection
 
     @property
     def device(self) -> str:
@@ -387,7 +407,7 @@ def parse(d) -> LiquidConfig:
         d["domain"],
         "domain",
         {"static_box_geoms", "floor_geom"},
-        {"max_contacts", "contact_tolerance_m", "floor_friction"},
+        {"max_contacts", "contact_tolerance_m", "floor_friction", "crease_contacts"},
     )
     boxes = _names(dom["static_box_geoms"], "domain.static_box_geoms")
     floor = _name(dom["floor_geom"], "domain.floor_geom")
@@ -404,6 +424,11 @@ def parse(d) -> LiquidConfig:
     floor_friction = 0.0
     if "floor_friction" in dom:
         floor_friction = _num(dom["floor_friction"], "domain.floor_friction", 0, MAX_FLOOR_FRICTION, lo_open=True)
+    crease_contacts = False
+    if "crease_contacts" in dom:
+        if dom["crease_contacts"] is not True:
+            _fail("domain.crease_contacts must be true when present")
+        crease_contacts = True
 
     if not isinstance(d["containers"], list):
         _fail("containers must be a list")
@@ -558,6 +583,7 @@ def parse(d) -> LiquidConfig:
         max_contacts=max_contacts,
         contact_tolerance_m=contact_tolerance,
         floor_friction=floor_friction,
+        crease_contacts=crease_contacts,
         containers=tuple(containers),
         boundaries=tuple(boundaries),
         surface=surface,

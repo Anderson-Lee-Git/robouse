@@ -1,0 +1,28 @@
+{
+  "id": "warp-1.19.0-dfsph-cuda-f32-v3",
+  "device": "cuda",
+  "warp": "1.19.0",
+  "precision": "float32",
+  "algorithm": "DFSPH (SPlisHSPlasH 2.19.0 formulation, warm start), Akinci 2012 boundary samples at 1.5 r thinned to a 0.6 x 1.5 r minimum spacing per body, Weiler 2018 implicit viscosity, Jeske 2023 surface tension; cubic spline kernel, support 4 r; implicit surface tension and viscosity start every particle without fluid neighbours at its row's exact solution and take at least one conjugate-gradient iteration",
+  "neighbour_capacity": {
+    "fluid": 64,
+    "boundary": 128
+  },
+  "boundary_min_spacing": 0.6,
+  "decoupled_rows": "exact",
+  "cg_min_iterations": 1,
+  "sources": {
+    "kernels.py": "6d146bceadf7f2bb0a58c446d6c6622bdeae446722327aed65a26e2e3a235509",
+    "sampling.py": "a67446f54a041ad05e6c763bd1ec35549f6ac9d674211962f7960db9aa569182",
+    "solver.py": "71f039c9d6533ec6fce551254ff0ff0577312739cd75a73e647151d495e263d5",
+    "thinning.py": "83e294a54c95c139132007d71f44c916d0cd4284c00bf6de6a5723999a6b1938",
+    "decoupled.py": "5525dbb3d12c3fc20b37b2a913a86944689ddc14965fe2f1492370dd928b0194"
+  },
+  "origin": "gpu/kernels.py and gpu/sampling.py are the adopted RoboCasa liquid 0.5.0 Warp kernels (robouse backends/robocasa/physics/liquid/gpu, commits 9ec9592, fe148db, 3dd4e1f), byte for byte; gpu/thinning.py is household (not adopted): the minimum-distance thinning of each mesh boundary's samples; gpu/decoupled.py is household (not adopted): exact decoupled rows and a first conjugate-gradient iteration of the implicit surface-tension and viscosity solves",
+  "license": "robouse; NVIDIA Warp is Apache-2.0",
+  "notes": [
+    "Household liquid contract 1.2.0. Needs a CUDA device; no CPU fallback.",
+    "Supersedes warp-1.19.0-dfsph-cuda-f32-v2 (kept unchanged): its implicit surface-tension and viscosity solves warm-start every particle at v + vdiff and stop on a global relative residual before the first iteration, so a particle without fluid neighbours or in a weakly coupled droplet keeps its warm-start error and apply_vdiff re-adds the previous step's velocity change every step; a flung droplet then accelerates at hundreds to thousands of m/s^2 until the time step falls below dt_min. v3 (gpu/decoupled.py, DecoupledWarpFluid) sets particles without fluid neighbours to their rows' exact solution (the solve's block preconditioner applied to the right-hand side) before each solve and always takes at least one conjugate-gradient iteration before the same convergence test. Kernels, vendored sampler, solver.py, thinning, capacities and the v1/v2 descriptors are unchanged.",
+    "Domain, continuous contact, validity, time step, absorbers, accounting, queries and surface run on the host, as the CPU contract."
+  ]
+}
