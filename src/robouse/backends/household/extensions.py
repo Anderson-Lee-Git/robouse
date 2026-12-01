@@ -18,6 +18,7 @@ The class (all methods but `__init__` optional):
     before_substep(world)           before each of the SUBSTEPS mj_step calls
     after_substep(world)            after each of them
     after_step(world)               after the substeps, before Goal.update and the state trace
+    after_reset(world)              once per reset, after the reset settling and before the Goal is constructed
     before_render(world, renderer)  before each image the backend renders (policy views, video), after the
                                     renderer's update_scene and before render; `renderer` is the mujoco.Renderer.
                                     For visual state only (e.g. uploading a deformed mesh into its GL context)
@@ -46,7 +47,7 @@ import importlib
 EXTENSIONS: dict[str, str] = {
     "liquid": "robouse.backends.household.liquid:Extension",
 }
-HOOKS = ("before_step", "before_substep", "after_substep", "after_step", "before_render")
+HOOKS = ("before_step", "before_substep", "after_substep", "after_step", "after_reset", "before_render")
 
 
 def load_class(key: str):
