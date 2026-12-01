@@ -56,6 +56,14 @@ args = sys.argv[1:]
 if args == ["--version"]:
     print("1.5.20")
     sys.exit(0)
+if args == ["models"]:  # agy refreshes an expired access token in the login under HOME whenever it runs
+    tok = os.path.join(os.environ["HOME"], ".gemini", "antigravity-cli", "antigravity-oauth-token")
+    data = json.load(open(tok))
+    if data.get("access_token") == "expired":
+        data["access_token"] = "ya29.refreshed"
+        json.dump(data, open(tok, "w"))
+    print("gemini-4-neon-medium\tGemini 4 Neon (Medium)")
+    sys.exit(0)
 if not (os.isatty(0) and os.isatty(1)):
     time.sleep(3600)  # the print-mode hang without a terminal
 home = os.environ["HOME"]
@@ -185,6 +193,47 @@ def test_the_account_is_verified_and_no_token_is_shown(agy_env, monkeypatch, tmp
     monkeypatch.delenv(agy.HOME_VAR)
     with pytest.raises(RuntimeError, match="needs ROBOUSE_AGY_HOME"):
         agy.verify_account()
+
+
+def test_each_trial_refreshes_its_own_copy_of_the_login(agy_env, monkeypatch, tmp_path, capsys) -> None:
+    # an expired access token and no account in the file: only a refreshed token tells Google's userinfo who it is
+    expired = {"access_token": "expired", "refresh_token": REFRESH}
+    _login(agy_env, expired)
+    before = (agy_env / agy.TOKEN).read_bytes()
+    monkeypatch.setattr(agy, "_userinfo_email", lambda tok, timeout=15.0: ACCOUNT if tok == "ya29.refreshed" else None)
+    with pytest.raises(RuntimeError, match="cannot verify"):
+        agy.verify_account()  # the designated login as it stands
+    homes = []
+    for n in range(2):  # two trials, each with its own refreshed copy
+        ws = tmp_path / f"ws{n}"
+        (ws / ".robouse").mkdir(parents=True)
+        launch = harnesses.build("antigravity-cli", "", "TASK", ws, None, _base(tmp_path))
+        assert launch.notes["account_verified_by"] == "userinfo"
+        home = ws / ".robouse" / "agy-home"
+        assert json.loads((home / agy.TOKEN).read_text())["access_token"] == "ya29.refreshed"
+        homes.append(home)
+    assert homes[0] != homes[1]
+    assert (agy_env / agy.TOKEN).read_bytes() == before  # the designated login is never refreshed or written
+    assert agy.main([]) == 0 and "ok:" in capsys.readouterr().out
+    assert (agy_env / agy.TOKEN).read_bytes() == before
+    # a refresh that fails, on a login that cannot be verified without it: refused, and the copy is removed
+    monkeypatch.setattr(agy, "refresh_login", lambda home, exe, **kw: "`agy models` exited with code 1")
+    ws = tmp_path / "ws-fail"
+    (ws / ".robouse").mkdir(parents=True)
+    with pytest.raises(RuntimeError, match=r"cannot verify.*agy models` exited with code 1") as e:
+        harnesses.build("antigravity-cli", "", "TASK", ws, None, _base(tmp_path))
+    assert REFRESH not in str(e.value)
+    assert not (ws / ".robouse" / "agy-home").exists()
+    assert agy.main([]) == 1
+
+
+def test_a_refresh_that_hangs_is_cut_off(agy_env, tmp_path) -> None:
+    slow = tmp_path / "slow-agy"
+    slow.write_text("#!/bin/sh\nsleep 30\n")
+    slow.chmod(0o755)
+    home = agy.trial_home(tmp_path / "ws", agy_env)
+    assert "did not finish within 0.5 s" in agy.refresh_login(home, str(slow), timeout=0.5)
+    assert "could not start" in agy.refresh_login(home, str(tmp_path / "missing"))
 
 
 # ---- the launch -----------------------------------------------------------------------------------------------------

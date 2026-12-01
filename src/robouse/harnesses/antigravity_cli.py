@@ -12,9 +12,12 @@ Gemini API key, Application Default Credentials or AI credits:
 The login is the one the user designated: ROBOUSE_AGY_HOME names a home folder under which the user signed in once
 with `HOME=$ROBOUSE_AGY_HOME agy` (on a machine without a desktop keyring agy keeps the login in files there:
 .gemini/antigravity-cli/antigravity-oauth-token and .config/antigravity/credential-user-scope), and
-ROBOUSE_AGY_ACCOUNT names the Google Account it must be. Before every trial `verify_account` reads the account the
-login belongs to and refuses a different one (or one it cannot read), so a trial never runs on another account and the
-runner never logs in, out or switches accounts. Nothing prints a token. `python -m robouse.harnesses.antigravity_cli`
+ROBOUSE_AGY_ACCOUNT names the Google Account it must be. Every trial copies the login files into its own home and has
+agy refresh that copy (`refresh_login`: agy renews an expired one-hour access token whenever it runs; Google keeps the
+refresh token, so trials refreshing in parallel do not disturb each other), then `verify_account` reads the account of
+the refreshed copy and refuses a different one (or one it cannot read), so a trial never runs on another account and the
+runner never logs in, out or switches accounts. The designated login itself is only read, never refreshed or written.
+Nothing prints a token. `python -m robouse.harnesses.antigravity_cli`
 runs the same check by hand.
 
 Isolation: everything agy reads or writes is per trial, inside the workspace's `.robouse/agy-home/` (HOME and the XDG
@@ -64,6 +67,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+REFRESH_TIMEOUT_S = 90.0  # `agy models`, which refreshes an expired access token in a trial's login copy
 HOME_VAR = "ROBOUSE_AGY_HOME"  # the designated login home (a HOME under which the user ran `agy` and signed in)
 ACCOUNT_VAR = "ROBOUSE_AGY_ACCOUNT"  # the Google Account that login must be
 BIN_VAR = "ROBOUSE_AGY_BIN"  # agy's path, when it is not `agy` on PATH
@@ -379,11 +383,11 @@ def login_account(home: Path, online: bool = True) -> tuple[str | None, str]:
     return None, "the token file names no account and Google's userinfo endpoint did not name one (expired token?)"
 
 
-def verify_account(environ=None, online: bool = True) -> tuple[Path, str]:
-    """(the designated login home, how the account was verified). Raises RuntimeError unless the login there belongs
-    to ROBOUSE_AGY_ACCOUNT. Never prints or returns a token."""
+def verify_account(environ=None, online: bool = True, home: Path | None = None) -> tuple[Path, str]:
+    """(the login home, how the account was verified). Raises RuntimeError unless the login under `home` (default: the
+    designated login home) belongs to ROBOUSE_AGY_ACCOUNT. Never prints or returns a token."""
     environ = os.environ if environ is None else environ
-    home = login_home(environ)
+    home = login_home(environ) if home is None else home
     want = environ.get(ACCOUNT_VAR, "").strip().lower()
     if not want:
         raise RuntimeError(f"antigravity-cli needs {ACCOUNT_VAR}: the Google Account the login under {HOME_VAR} is")
@@ -391,7 +395,7 @@ def verify_account(environ=None, online: bool = True) -> tuple[Path, str]:
     if got is None:
         raise RuntimeError(
             f"cannot verify which Google Account the agy login under {HOME_VAR} is ({how}); refusing to run on an "
-            f"unverified account. Run `HOME={home} agy` once so it refreshes its login, then retry"
+            f"unverified account. If the login has expired or was revoked, sign in again with `HOME=<{HOME_VAR}> agy`"
         )
     if got.strip().lower() != want:
         raise RuntimeError(
@@ -416,6 +420,46 @@ def trial_home(workspace: Path, login: Path) -> Path:
         with os.fdopen(fd, "wb") as f:
             f.write(src.read_bytes())
     return home
+
+
+def refresh_login(home: Path, exe: str, environ=None, timeout: float = REFRESH_TIMEOUT_S) -> str:
+    """Have agy refresh the login copy in a trial's private home: `agy models` (no terminal needed) renews the access
+    token there when it has expired and writes it back to that copy only. Returns "" or why it did not finish; the
+    account check that follows (verify_account on the same home) decides. The designated login is never touched, and
+    nothing agy prints is kept (it holds no token, but it is not needed)."""
+    environ = os.environ if environ is None else environ
+    env = {
+        "PATH": environ.get("PATH", os.defpath),
+        "HOME": str(home),
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "XDG_CACHE_HOME": str(home / ".cache"),
+        "XDG_DATA_HOME": str(home / ".local" / "share"),
+        "XDG_STATE_HOME": str(home / ".local" / "state"),
+        "NO_COLOR": "1",
+        "TERM": "dumb",
+    }
+    try:
+        out = subprocess.run(
+            [exe, "models"], env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, check=False
+        )
+    except subprocess.TimeoutExpired:
+        return f"`agy models` did not finish within {timeout:g} s"
+    except OSError as e:
+        return f"`agy models` could not start ({type(e).__name__})"
+    return "" if out.returncode == 0 else f"`agy models` exited with code {out.returncode}"
+
+
+def fresh_login(workspace: Path, exe: str, online: bool = True) -> tuple[Path, str]:
+    """(a trial home holding a private, refreshed copy of the designated login, how its account was verified). The copy
+    is removed again when the account check refuses it."""
+    home = trial_home(workspace, login_home())
+    why = refresh_login(home, exe) if online else ""
+    try:
+        _, how = verify_account(online=online, home=home)
+    except RuntimeError as e:
+        shutil.rmtree(home, ignore_errors=True)
+        raise RuntimeError(f"{e}" + (f" ({why})" if why else "")) from None
+    return home, how
 
 
 # ---- the turn cap ------------------------------------------------------------------------------------------------
@@ -581,13 +625,15 @@ def build(model, prompt, workspace: Path, task, env: dict):
     if why := refusal_env():
         raise RuntimeError(why)
     exe = agy_exe()
-    login, how = verify_account()
+    login = login_home()
+    if not os.environ.get(ACCOUNT_VAR, "").strip():
+        verify_account()  # the missing-account message, before anything is copied
+    home, how = fresh_login(workspace, exe)
     turns = env.pop(MAX_TURNS_ENV, "")
     effort = env.pop(EFFORT_ENV, "")
     for k in list(env):
         if k.startswith(STRIPPED) or k in API_KEY_VARS:
             env.pop(k)
-    home = trial_home(workspace, login)
     gem = home / ".gemini"
     settings = _write(gem / "antigravity-cli" / "settings.json", json.dumps(SETTINGS, indent=2))
     config = _write(gem / "config" / "config.json", json.dumps(CONFIG, indent=2))
@@ -662,9 +708,12 @@ def main(argv: list[str] | None = None) -> int:
     if why := refusal_env():
         print(f"refused: {why}", file=sys.stderr)
         return 2
+    import tempfile
+
     try:
-        home, how = verify_account(online=not args.offline)
         exe = agy_exe()
+        with tempfile.TemporaryDirectory(prefix="robouse-agy-check-") as tmp:  # a refreshed private copy, then gone
+            _, how = fresh_login(Path(tmp), exe, online=not args.offline)
     except RuntimeError as e:
         print(f"refused: {e}", file=sys.stderr)
         return 1
