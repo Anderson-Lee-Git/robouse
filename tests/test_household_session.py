@@ -294,7 +294,7 @@ def test_state_trace(tmp_path, pkg):
     path = run / "state-trace.jsonl.gz"
     rows = read_trace(path)
     head, end = rows[0], rows[-1]
-    assert head["kind"] == "header" and head["format"] == "robouse-state-trace" and head["version"] == "2.0.0"
+    assert head["kind"] == "header" and head["format"] == "robouse-state-trace" and head["version"] == "2.1.0"
     assert head["backend"] == "household" and head["package"] == P.load(pkg).identity and head["control"] == "eef"
     assert set(head["objects"]) == {"cube"} and set(head["fixtures"]) == {"table", "pad"}
     states = [r for r in rows if r["kind"] == "state"]

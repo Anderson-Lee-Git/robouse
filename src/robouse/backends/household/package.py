@@ -1,4 +1,4 @@
-"""A compiled scene package: what the household backend loads for one episode (`household-episode`, spec 1.1.0; the
+"""A compiled scene package: what the household backend loads for one episode (`household-episode`, spec 1.5.0; the
 benchmark's `docs/specification.md` "Compiled package" and `episode.schema.json` own the format).
 
     <package>/episode.json   entry point (below); its sha256 is the package's identity
@@ -7,7 +7,7 @@ benchmark's `docs/specification.md` "Compiled package" and `episode.schema.json`
     <package>/assets/...     what scene.xml refers to
     <package>/plugin/...     goal.py (`goal:Goal`), behaviour.py (`behaviour:Behaviour`) and their vendored helpers
 
-episode.json: {"format": "household-episode", "format_version": "1.n.y" (n <= 1), "scene": "scene.xml",
+episode.json: {"format": "household-episode", "format_version": "1.n.y" (n <= 5), "scene": "scene.xml",
   "robot": {"model": "fr3_2f85", "base": {"pos": [3], "quat": [w x y z]},
             "pedestal": {"half_extents_m": [2], "height_m": h, "rgba": [4]},
             "initial_qpos": [7], "initial_gripper_open": 0..1},
@@ -16,15 +16,17 @@ episode.json: {"format": "household-episode", "format_version": "1.n.y" (n <= 1)
   "budgets": {"max_steps": 45000, "settle_steps": 25, "reset_settle_steps": n},
   "plugins": {"path": "plugin", "goal": null | "goal:Goal", "behaviour": null | "behaviour:Behaviour",
               "behaviour_config": {}, "helpers": null | {"goals": semver, "behaviours": semver}},
-  "trace": {"objects": [...], "fixtures": [...], "room": "room"},
+  "trace": {"objects": [...], "fixtures": [...], "room": "room", "flexes"?: {object: "<object>/<flex>"}},
   "compute": {"device": "cpu" | "gpu"},  "gpu" exactly when the liquid is on a GPU liquid contract (1.2.0)
   "files": {relpath: sha256, ...},   every other file of the package
   <extension key>: {...}}            optional physics extensions (extensions.py), e.g. a liquid; each key must be
                                      registered there and its module importable
 
 `format_version` follows the spec's minor rule: a minor only adds optional fields or enum values, so this backend
-reads any 1.n.y with n <= 1 unchanged (1.0.0 packages included) and refuses a newer minor or another major. Spec 1.1
-added liquid contracts 1.1.0 and 1.2.0 and `compute.device` "gpu".
+reads any 1.n.y with n <= 5 unchanged (1.0.0 packages included) and refuses a newer minor or another major. Spec 1.1
+added liquid contracts 1.1.0 and 1.2.0 and `compute.device` "gpu"; 1.2, 1.3 and 1.4 changed no package field; 1.5
+added deformable objects: the optional `trace.flexes` names each object's flex in scene.xml (a grid flexcomp whose vertex
+bodies sit under the object's static root body), and the state trace records its vertices (state_trace.py 2.1.0).
 
 The protocol constants (render, control, budgets other than reset_settle_steps) must equal the backend's own. Nothing
 here is shown to the policy; errors name fields, never paths or task names.
@@ -42,7 +44,7 @@ from . import extensions as X
 from .robot import CONTROL_DT, PHYSICS_DT, RENDER
 
 FORMAT = "household-episode"
-SPEC_MAJOR_MINOR = (1, 1)  # newest spec this backend reads; it reads 1.0.x to 1.1.x
+SPEC_MAJOR_MINOR = (1, 5)  # newest spec this backend reads; it reads 1.0.x to 1.5.x
 MAX_STEPS_CAP = 45_000  # technical cap: 900 s of robot time at 50 Hz
 SETTLE_STEPS = 25  # holding still after `done`, before the goal check
 RESERVED_CAMERAS = ("camera_1", "camera_2")
@@ -122,13 +124,13 @@ def _quat(x, what: str) -> list[float]:
     return [v / n for v in q]
 
 
-def _obj(d, key: str, keys: set[str]) -> dict:
+def _obj(d, key: str, keys: set[str], optional: set[str] = frozenset()) -> dict:
     v = d.get(key)
     if not isinstance(v, dict):
         raise PackageError(f"episode.json needs an object `{key}`")
     if missing := keys - set(v):
         raise PackageError(f"`{key}` is missing {sorted(missing)}")
-    if extra := set(v) - keys:
+    if extra := set(v) - keys - set(optional):
         raise PackageError(f"`{key}` has unknown fields {sorted(extra)}")
     return v
 
@@ -236,7 +238,16 @@ def load(root, *, verify_files: bool = True) -> Episode:
             raise PackageError("plugins.helpers must be null or {goals, behaviours}")
         if not all(isinstance(v, str) and _SEMVER_RE.match(v) for v in helpers.values()):
             raise PackageError("plugins.helpers versions must be semver strings")
-    tr = _obj(d, "trace", {"objects", "fixtures", "room"})
+    tr = dict(_obj(d, "trace", {"objects", "fixtures", "room"}, optional={"flexes"}))
+    if "flexes" in tr:  # spec 1.5: deformable objects
+        flexes = tr["flexes"]
+        if int(m[2]) < 5 or not isinstance(flexes, dict) or not flexes:
+            raise PackageError("trace.flexes needs format_version 1.5 or later and at least one object")
+        objs = tr["objects"] if isinstance(tr["objects"], list) else []
+        for k, v in flexes.items():
+            if k not in objs or not (isinstance(v, str) and v.startswith(k + "/") and len(v) > len(k) + 1):
+                raise PackageError("trace.flexes maps a traced object to its own flex (<object>/<flex>)")
+        tr["flexes"] = dict(flexes)
     comp = _obj(d, "compute", {"device"})
     if comp["device"] not in ("cpu", "gpu"):
         raise PackageError("compute.device must be cpu or gpu")
@@ -273,7 +284,7 @@ def load(root, *, verify_files: bool = True) -> Episode:
         behaviour=pl["behaviour"],
         behaviour_config=dict(pl["behaviour_config"]),
         helpers=dict(helpers) if helpers is not None else None,
-        trace=dict(tr),
+        trace=tr,
         files=dict(files or {}),
         extensions=ext,
     )
@@ -315,6 +326,25 @@ def check_scene(spec) -> None:
                 raise PackageError(f"scene.xml must not name anything robot/... ({kind[:-1]})")
     if len(spec.cameras):
         raise PackageError("scene.xml must not define cameras (the backend adds camera_1 and camera_2)")
+
+
+def check_flexes(model, trace: dict) -> None:
+    """Every `trace.flexes` entry (spec 1.5) is a flex of the compiled scene whose vertex bodies all sit under its
+    object's root body."""
+    import mujoco
+
+    for obj, name in (trace.get("flexes") or {}).items():
+        f = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_FLEX, name)
+        root = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, obj)
+        if f < 0 or root < 0:
+            raise PackageError("trace.flexes names a flex or object that scene.xml does not have")
+        a, n = int(model.flex_vertadr[f]), int(model.flex_vertnum[f])
+        for b in model.flex_vertbodyid[a : a + n]:
+            b = int(b)
+            while b > 0 and b != root:
+                b = int(model.body_parentid[b])
+            if b != root:
+                raise PackageError("a trace.flexes flex has vertices outside its object")
 
 
 def write_files_map(root) -> dict:
