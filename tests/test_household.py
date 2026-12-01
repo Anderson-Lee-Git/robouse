@@ -140,7 +140,8 @@ def test_package_validation(tmp_path, pkg):
 @pytest.mark.parametrize(
     "version,ok",
     [("1.0.0", True), ("1.0.3", True), ("1.1.0", True), ("1.1.2", True),
-     ("1.2.0", False), ("1.10.0", False), ("2.0.0", False), ("0.1.0", False), ("1.1", False)],
+     ("1.2.0", True), ("1.4.0", True), ("1.5.0", True), ("1.6.0", False), ("1.10.0", False), ("2.0.0", False), ("0.1.0", False),
+     ("1.1", False)],
 )  # fmt: skip
 def test_format_version_minor_rule(tmp_path, pkg, version, ok):
     """An earlier or equal spec minor of the same major loads unchanged; a newer minor or another major is refused."""

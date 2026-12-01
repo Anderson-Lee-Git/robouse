@@ -1,16 +1,17 @@
-"""Physical-state trace of a household episode (format `robouse-state-trace` 2.0.0, backend `household`).
+"""Physical-state trace of a household episode (format `robouse-state-trace` 2.1.0, backend `household`).
 
 A researcher-only record of what physically happened, written by the simulation (in-process or in the worker) into
 the episode's run folder as `state-trace.jsonl.gz` (gzip, one JSON object per line; `<trial>/episode/` in a runner
 trial). It is never part of an observation, a reply or anything a policy can request: Text episodes and practice or
 development episodes (ROBOUSE_STATE_TRACE=0) do not write it, and run folders are denied to policies. Same line
 structure as the RoboCasa trace (backends/robocasa/state_trace.py, 1.1.0), so its readers work unchanged; 2.0.0 adds
-contact forces and the robot's joint-level state, and names things by the package's instance names.
+contact forces and the robot's joint-level state, and names things by the package's instance names; 2.1.0 adds the
+vertices of deformable objects (spec 1.5 packages' `trace.flexes`) and is otherwise unchanged.
 
 Lines, in order:
   header  {"kind": "header", "format", "version", "backend": "household", "package": identity (sha256 of
            episode.json), "control", "stride": 1, "precision", "room", "objects": {name: {"body", "joints"?: {joint:
-           "hinge"|"slide"}}}, "fixtures": {name: {"joints": {joint: kind}, "parts": [...], "box"}}, "robot": {...},
+           "hinge"|"slide"}, "flex"?: {"name", "vertices", "radius"}}}, "fixtures": {name: {"joints": {joint: kind}, "parts": [...], "box"}}, "robot": {...},
            "extensions": [keys], "forces": how forces are measured, "source": {"kind": "live"}}
   state   {"kind": "state", "step", "phase", "t", "digest", "robot", "objects", "fixtures", "contacts",
            "contact_forces", "welds"?, <extension key>?}
@@ -28,11 +29,15 @@ decimals, boxes to 0.1 mm, forces to 1 mN):
              "pad_force": {label: N} normal force of the finger pads on each thing they touch}
   objects   {name: {"pos", "quat", "v": linear speed m/s (free objects), "box": world box of its colliding geoms,
              "on": [what supports it from below], "in": {fixture: fraction of its box inside the fixture's fixed box},
-             "joints"?, "speeds"?: hinge/slide joints inside the object (at most 8), named without the instance}}
+             "joints"?, "speeds"?: hinge/slide joints inside the object (at most 8), named without the instance,
+             "flex"?: a deformable object's vertex positions [[x, y, z], ...] in the flex's vertex order, rounded to
+             0.1 mm; its "box" is then the vertices' box grown by the vertex radius, and "pos"/"quat" are its static
+             root frame}}
   fixtures  {name: {"joints": {joint: value}, "parts": {part: world box of a moving part}}}
   contacts  [[a, b], ...] active contact pairs (sorted, a < b). Sides: an object, a fixture (`<fixture>` its fixed
             body, `<fixture>/<part>` a body moved by one of its joints), `<object>/<part>` likewise, the room shell
-            (`room`), `robot:gripper`, `robot:arm`, `robot:base` (link 0 and the pedestal), or `world`. Pairs within
+            (`room`), `robot:gripper`, `robot:arm`, `robot:base` (link 0 and the pedestal), or `world`; a deformable
+            object's flex is the object itself. Pairs within
             one instance or within the robot are left out, and so are pairs with neither an object nor the moving robot.
   contact_forces  [[a, b, n, normal_N, tangential_N, peak_normal_N], ...]: first one row per `contacts` pair, in the
             same order, then the pairs that touched only during the control step's earlier substeps (n = 0). n: the
@@ -57,7 +62,7 @@ import mujoco
 import numpy as np
 
 FORMAT = "robouse-state-trace"
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 FILENAME = "state-trace.jsonl.gz"
 PRECISION = 6
 FORCE_DECIMALS = 3
@@ -108,6 +113,7 @@ class Tracer:
                     n: {
                         "body": n,
                         **({"joints": {s: k for s, _, _, k in self.obj_joints[n]}} if self.obj_joints.get(n) else {}),
+                        **({"flex": self.flex_meta[n]} if n in self.flex_meta else {}),
                     }
                     for n in self.objects
                 },
@@ -140,12 +146,26 @@ class Tracer:
                 roots[b] = inst
         self.obj_body = {n: mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, n) for n in self.objects}
         self.objects = [n for n in self.objects if self.obj_body[n] >= 0]
+        self.obj_body = {n: self.obj_body[n] for n in self.objects}
         owner = [""] * nbody  # the instance a body belongs to (its nearest listed ancestor)
         for b in range(1, nbody):
             k = b
             while k > 0 and k not in roots:
                 k = int(parent[k])
             owner[b] = roots.get(k, "")
+        # deformable objects (spec 1.5 `trace.flexes`): their flex's vertex range and radius; the vertex bodies are
+        # the object itself, not parts
+        self.obj_flex: dict[str, tuple[int, int, float]] = {}
+        self.flex_meta: dict[str, dict] = {}
+        vert_bodies: set[int] = set()
+        for n, fname in (tr.get("flexes") or {}).items():
+            f = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_FLEX, fname)
+            if n not in self.obj_body or f < 0:
+                continue
+            a, k = int(m.flex_vertadr[f]), int(m.flex_vertnum[f])
+            self.obj_flex[n] = (a, a + k, float(m.flex_radius[f]))
+            self.flex_meta[n] = {"name": fname, "vertices": k, "radius": round(float(m.flex_radius[f]), PRECISION)}
+            vert_bodies.update(int(b) for b in m.flex_vertbodyid[a : a + k])
         # the bodies a hinge or slide joint moves inside an object or fixture: `<instance>/<part>` (part: the body's
         # own name without the instance prefix)
         part_root: dict[int, str] = {}
@@ -157,7 +177,7 @@ class Tracer:
             jt = int(m.jnt_type[j])
             b = int(m.jnt_bodyid[j])
             inst = owner[b]
-            if jt not in (mujoco.mjtJoint.mjJNT_HINGE, mujoco.mjtJoint.mjJNT_SLIDE) or not inst:
+            if jt not in (mujoco.mjtJoint.mjJNT_HINGE, mujoco.mjtJoint.mjJNT_SLIDE) or not inst or b in vert_bodies:
                 continue
             short = (m.joint(j).name or str(j)).removeprefix(inst + "/")
             kind = "hinge" if jt == mujoco.mjtJoint.mjJNT_HINGE else "slide"
@@ -405,8 +425,15 @@ class Tracer:
             if support.get(n):
                 row["on"] = support[n]
             gs = self.obj_geoms.get(n)
-            if gs:
-                lo, hi = self._box(gs)
+            box = self._box(gs) if gs else None
+            if n in self.obj_flex:
+                a, e, rad = self.obj_flex[n]
+                v = d.flexvert_xpos[a:e]
+                row["flex"] = np.round(v, 4).tolist()
+                lo, hi = v.min(axis=0) - rad, v.max(axis=0) + rad
+                box = (lo, hi) if box is None else (np.minimum(box[0], lo), np.maximum(box[1], hi))
+            if box is not None:
+                lo, hi = box
                 row["box"] = [_r(lo, 4), _r(hi, 4)]
                 if inside := self._inside(lo, hi):
                     row["in"] = inside
