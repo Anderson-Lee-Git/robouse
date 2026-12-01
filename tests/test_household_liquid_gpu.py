@@ -138,12 +138,16 @@ def test_compute_device_matches_liquid_contract(tmp_path):
 @pytest.mark.parametrize("backend", C.GPU_BACKENDS)
 def test_gpu_backend_pin_and_kernel_sources(backend):
     pn = G.check_backend(backend)
-    files = {"kernels.py", "sampling.py", "solver.py"} | ({"thinning.py"} if backend.endswith("-v2") else set())
+    version = int(backend.rsplit("-v", 1)[1])
+    files = {"kernels.py", "sampling.py", "solver.py"} | ({"thinning.py"} if version >= 2 else set())
+    files |= {"decoupled.py"} if version >= 3 else set()
     assert pn["device"] == "cuda" and pn["warp"] == "1.19.0" and set(pn["sources"]) == files
     assert {k: pn["sources"][k] for k in G.pin_sources()} == G.pin_sources()
     for rel in files:
         assert hashlib.sha256((G.HERE / rel).read_bytes()).hexdigest() == pn["sources"][rel]
-    assert ("boundary_min_spacing" in pn) == backend.endswith("-v2")
+    assert ("boundary_min_spacing" in pn) == (version >= 2)
+    assert (pn.get("decoupled_rows") == "exact") == (version >= 3)
+    assert (pn.get("cg_min_iterations") == 1) == (version >= 3)
     assert G.is_gpu(backend) and not G.is_gpu(T.liquid_block("pour")["backend"])
     # the kernels are the adopted RoboCasa liquid 0.5.0 GPU kernels, byte for byte (when that backend is present)
     adopted = Path(G.HERE).parents[2] / "robocasa" / "physics" / "liquid" / "gpu"
@@ -316,3 +320,122 @@ def test_backend_v2_selects_the_thinned_solver_and_v1_stays_unthinned():
     v1 = C.parse({**T.gpu_block(T.liquid_block("pour")), "backend": "warp-1.19.0-dfsph-cuda-f32-v1"})
     assert v2.backend == "warp-1.19.0-dfsph-cuda-f32-v2" and E._fluid_class(v2) is ThinnedWarpFluid
     assert E._fluid_class(v1) is G.WarpFluid
+
+
+def test_backend_v3_selects_the_decoupled_solver():
+    pytest.importorskip("warp")
+    from robouse.backends.household.liquid import extension as E
+    from robouse.backends.household.liquid.gpu.decoupled import DecoupledWarpFluid
+    from robouse.backends.household.liquid.gpu.thinning import ThinnedWarpFluid
+
+    v3 = C.parse({**T.gpu_block(T.liquid_block("pour")), "backend": "warp-1.19.0-dfsph-cuda-f32-v3"})
+    assert E._fluid_class(v3) is DecoupledWarpFluid and issubclass(DecoupledWarpFluid, ThinnedWarpFluid)
+
+
+def _cg_harness(cls, wp, device, cnt_f):
+    """A bare solver object holding only what `_cg` reads: n, device, Warp, kernels, scratch and the neighbour counts."""
+    from robouse.backends.household.liquid.gpu import kernels as K
+
+    f = object.__new__(cls)
+    n = len(cnt_f)
+    f.wp, f.K, f.n, f.device = wp, K, n, device
+    f.cg = {k: wp.zeros(n, dtype=wp.vec3, device=device) for k in ("x", "r", "p", "z", "tmp", "b")}
+    f.sc = {k: wp.zeros(1, dtype=float, device=device) for k in ("rhs2", "res2", "abs_new", "abs_old", "p_ap")}
+    f.cnt_f = wp.array(np.asarray(cnt_f, np.int32), dtype=int, device=device)
+    return f
+
+
+@pytest.mark.parametrize("backend", ["warp-1.19.0-dfsph-cuda-f32-v2", "warp-1.19.0-dfsph-cuda-f32-v3"])
+def test_cg_warm_start_of_a_particle_without_neighbours(backend):
+    """A particle without fluid neighbours has a decoupled (here identity) row, so its exact solution is b. Its
+    warm-start error (0.02 m/s) is below the global relative tolerance against two fast coupled particles, so the
+    conjugate gradient returns at once: v2 keeps the error (re-added every step through vdiff); v3 solves the row."""
+    _gpu_or_skip()
+    from robouse.backends.household.liquid.gpu.decoupled import DecoupledWarpFluid
+    from robouse.backends.household.liquid.gpu.thinning import ThinnedWarpFluid
+
+    wp, device = G.warp_device(backend)
+    cls = DecoupledWarpFluid if backend.endswith("-v3") else ThinnedWarpFluid
+    f = _cg_harness(cls, wp, device, [1, 1, 0])
+    b = np.array([[3.0, 0.0, 0.0], [0.0, 3.0, 0.0], [0.1, 0.2, -1.0]], np.float32)
+    guess = b.copy()
+    guess[2, 0] += np.float32(0.02)  # v + vdiff with a stale vdiff on the lone particle
+    wp.copy(f.cg["b"], wp.array(b, dtype=wp.vec3, device=device))
+    wp.copy(f.cg["x"], wp.array(guess, dtype=wp.vec3, device=device))
+
+    def matvec(vec, out):
+        wp.copy(out, vec)
+
+    def precond(r, z):
+        wp.copy(z, r)
+
+    it = f._cg(matvec, precond, f.cg["b"], f.cg["x"], 0.01, 100)
+    x = f.cg["x"].numpy()
+    assert it == 0
+    assert np.allclose(x[:2], b[:2])
+    if cls is DecoupledWarpFluid:
+        assert np.array_equal(x[2], b[2])
+    else:
+        assert np.allclose(x[2] - b[2], [0.02, 0.0, 0.0], atol=1e-6)
+
+
+@pytest.mark.parametrize("backend", ["warp-1.19.0-dfsph-cuda-f32-v2", "warp-1.19.0-dfsph-cuda-f32-v3"])
+def test_cg_warm_start_of_a_weakly_coupled_particle(backend):
+    """A particle of a weakly coupled droplet (it has fluid neighbours, so its row is not solved up front) with the same
+    stale warm-start error: v2 returns before the first iteration and keeps it; v3 always takes one iteration, which
+    removes it (here exactly, the preconditioned system being the identity)."""
+    _gpu_or_skip()
+    from robouse.backends.household.liquid.gpu.decoupled import DecoupledWarpFluid
+    from robouse.backends.household.liquid.gpu.thinning import ThinnedWarpFluid
+
+    wp, device = G.warp_device(backend)
+    cls = DecoupledWarpFluid if backend.endswith("-v3") else ThinnedWarpFluid
+    f = _cg_harness(cls, wp, device, [1, 1, 1])
+    b = np.array([[3.0, 0.0, 0.0], [0.0, 3.0, 0.0], [0.1, 0.2, -1.0]], np.float32)
+    guess = b.copy()
+    guess[2, 0] += np.float32(0.02)
+    wp.copy(f.cg["b"], wp.array(b, dtype=wp.vec3, device=device))
+    wp.copy(f.cg["x"], wp.array(guess, dtype=wp.vec3, device=device))
+
+    def matvec(vec, out):
+        wp.copy(out, vec)
+
+    def precond(r, z):
+        wp.copy(z, r)
+
+    it = f._cg(matvec, precond, f.cg["b"], f.cg["x"], 0.01, 100)
+    x = f.cg["x"].numpy()
+    if cls is DecoupledWarpFluid:
+        assert it == 1
+        np.testing.assert_allclose(x, b, atol=1e-6)
+    else:
+        assert it == 0
+        assert np.allclose(x[2] - b[2], [0.02, 0.0, 0.0], atol=1e-6)
+
+
+def test_gpu_lone_particle_with_a_stale_warm_start_flies_ballistically(tmp_path):
+    """Under v3 a particle flung clear of the liquid with a stale implicit-solve warm start (vdiff) falls under gravity
+    alone, with surface tension and viscosity on. (Under v2 the stale change comes back on every substep whenever the
+    solve's first residual test already passes, which needs the rest of the liquid moving: see the test above.)"""
+    _gpu_or_skip()
+    backend = "warp-1.19.0-dfsph-cuda-f32-v3"
+    d = {**T.gpu_block(T.liquid_block("rest")), "backend": backend}
+    d["material"]["surface_tension"] = {"method": "jeske2023", "coefficient": 0.07274, "boundary_adhesion": 0.0}
+    sim = _make(tmp_path, "rest", liquid=d)
+    f = _ext(sim).fluid
+    wp = f.wp
+    k = 0
+    f.positions()[k] = (T.CUP_XY[0], T.CUP_XY[1], T.TOP + T.CUP_H + 0.10)  # 10 cm above the cup, in free air
+    f.velocities()[k] = 0.0
+    stale = np.zeros((f.n, 3), np.float32)
+    stale[k] = (0.05, 0.0, 0.0)
+    for arr in (f.vdiff_st, f.vdiff_visc):
+        wp.copy(arr, wp.array(stale, dtype=wp.vec3, device=f.device))
+    t0 = f.time
+    steps = f.advance(t0 + 0.02)
+    v = f.velocities()[k].astype(float)
+    metric(f"lone_particle.{backend}.steps", steps)
+    metric(f"lone_particle.{backend}.velocity", json.dumps(v.tolist()))
+    assert type(f).__name__ == "DecoupledWarpFluid" and steps >= 10
+    assert abs(v[0]) < 1e-3 and abs(v[1]) < 1e-3 and abs(v[2] + 9.81 * 0.02) < 5e-3
+    sim.close()

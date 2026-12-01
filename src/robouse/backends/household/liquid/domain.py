@@ -23,6 +23,8 @@ from .config import (
 
 SOLID_TOLERANCE_M = 2e-6  # a free particle centre deeper than this inside a static box is invalid
 CONTACT_OFFSET_M = 1e-6  # outward offset of a resolved contact (float32 world positions)
+PARALLEL_COS = 1e-9  # crease_contacts: two contact normals closer than this to parallel are the same plane
+PARALLEL_SIN = 1e-6  # crease_contacts: two contact planes whose normals' cross product is shorter make no crease
 
 
 class LiquidValidityError(RuntimeError):
@@ -103,6 +105,7 @@ class StaticDomain:
         max_contacts: int = DEFAULT_MAX_CONTACTS,
         contact_tolerance: float = 0.0,
         floor_friction: float = 0.0,
+        crease_contacts: bool = False,
     ):
         self.boxes = list(boxes)
         self.radius = float(radius)
@@ -117,6 +120,9 @@ class StaticDomain:
         self.floor_friction = float(floor_friction)
         if not 0.0 <= self.floor_friction <= MAX_FLOOR_FRICTION:
             raise ValueError(f"a liquid domain floor friction must be in [0, {MAX_FLOOR_FRICTION}]")
+        if not isinstance(crease_contacts, bool):
+            raise ValueError("a liquid domain's crease_contacts must be a boolean")
+        self.crease_contacts = crease_contacts
         self.contacts: dict[str, int] = {}
         if not self.boxes or not np.isfinite(radius) or radius <= 0:
             raise ValueError("a liquid domain needs static boxes and a positive radius")
@@ -201,6 +207,7 @@ class StaticDomain:
         start = np.asarray(start, float).copy()
         end = np.asarray(end, float).copy()
         velocity = np.asarray(velocity, float).copy()
+        active = {}  # crease_contacts: particle index -> outward normals of this step's distinct contact planes
         for _ in range(self.max_contacts):
             if not len(start):
                 return end, velocity
@@ -228,16 +235,63 @@ class StaticDomain:
             n = normals[ids]
             contact = start[ids] + first[ids, None] * (end[ids] - start[ids])
             remaining = end[ids] - contact
-            remaining -= np.minimum(np.einsum("ij,ij->i", remaining, n), 0)[:, None] * n
+            if self.crease_contacts:
+                remaining, velocity[ids] = self._crease_project(active, ids, n, remaining, velocity[ids])
+            else:
+                remaining -= np.minimum(np.einsum("ij,ij->i", remaining, n), 0)[:, None] * n
+                vn = np.einsum("ij,ij->i", velocity[ids], n)
+                velocity[ids] -= np.minimum(vn, 0)[:, None] * n
             contact += CONTACT_OFFSET_M * n
             end[ids] = contact + remaining
             start[ids] = contact
-            vn = np.einsum("ij,ij->i", velocity[ids], n)
-            velocity[ids] -= np.minimum(vn, 0)[:, None] * n
             for k, count in zip(*np.unique(owner[ids], return_counts=True), strict=True):
                 name = self.boxes[k].name
                 self.contacts[name] = self.contacts.get(name, 0) + int(count)
         raise LiquidValidityError("unresolved multiple static contacts in one SPH step")
+
+    @staticmethod
+    def _crease_project(active, ids, n, remaining, velocity):
+        """crease_contacts: the remaining motion and the velocity of the contacting particles `ids` projected onto
+        the cone of every distinct plane they touched in this step (the newest normal `n` added to `active`), not
+        onto the newest plane alone. A first contact is the plain tangent-plane projection; in a crease of two planes
+        the motion keeps only its component along the crease line, in a corner of three it stops."""
+        remaining, velocity = remaining.copy(), velocity.copy()
+        for r, i in enumerate(ids.tolist()):
+            planes = active.setdefault(i, [])
+            if not any(float(q @ n[r]) > 1.0 - PARALLEL_COS for q in planes):
+                planes.append(n[r].copy())
+                del planes[:-3]  # the three newest distinct planes bound the motion in three dimensions
+            remaining[r] = project_cone(remaining[r], planes)
+            velocity[r] = project_cone(velocity[r], planes)
+        return remaining, velocity
+
+
+def project_cone(d, normals):
+    """The closest point to the vector d in the cone {x : x . n >= 0 for every n in normals} (one to three unit
+    normals): the nearest feasible candidate among d, its projections onto each plane, onto each crease line and the
+    origin. One normal gives d - min(d . n, 0) n."""
+    d = np.asarray(d, float)
+    if len(normals) == 1:
+        nn = normals[0]
+        return d - min(float(d @ nn), 0.0) * nn
+    N = np.asarray(normals, float)
+    tol = 1e-12 * float(np.linalg.norm(d))
+    cands = [d]
+    cands += [d - float(d @ q) * q for q in N]
+    for a in range(len(N)):
+        for b in range(a + 1, len(N)):
+            e = np.cross(N[a], N[b])
+            ne = float(np.linalg.norm(e))
+            if ne > PARALLEL_SIN:
+                e /= ne
+                cands.append(float(d @ e) * e)
+    best, best_d2 = np.zeros(3), float(d @ d)
+    for c in cands:
+        if np.all(N @ c >= -tol):
+            d2 = float((c - d) @ (c - d))
+            if d2 < best_d2:
+                best, best_d2 = c, d2
+    return best
 
 
 def make_domain(
@@ -249,6 +303,7 @@ def make_domain(
     max_contacts: int = DEFAULT_MAX_CONTACTS,
     contact_tolerance: float = 0.0,
     floor_friction: float = 0.0,
+    crease_contacts: bool = False,
 ) -> StaticDomain:
     """The domain of the named compiled collision boxes, which must not move (no joint above them)."""
     import mujoco
@@ -268,4 +323,4 @@ def make_domain(
         boxes.append(
             SolidBox(name, np.array(data.geom_xpos[gid]), np.array(data.geom_xmat[gid]), np.array(model.geom_size[gid]))
         )
-    return StaticDomain(boxes, radius, floor, max_contacts, contact_tolerance, floor_friction)
+    return StaticDomain(boxes, radius, floor, max_contacts, contact_tolerance, floor_friction, crease_contacts)
