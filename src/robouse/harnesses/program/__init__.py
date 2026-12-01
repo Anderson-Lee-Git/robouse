@@ -364,6 +364,8 @@ def build(harness: str, model: str, prompt: str, workspace: Path, task: Any, env
         if (t := _flag(inner.cmd, "--max-turns"))
         else (inner.turn_cap.cap if inner.turn_cap is not None else None),
         "prompt": text,
+        # a plan-prefill trial's execute phase: the Claude Code session of its plan phase, which the agent resumes
+        **({"resume": r} if (r := _flag(inner.cmd, "--resume")) else {}),
     }
     state: dict[str, Any] = {}
 

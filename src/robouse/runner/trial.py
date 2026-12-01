@@ -604,6 +604,120 @@ def _mark_infrastructure_error(episode: dict, exc: str) -> None:
         episode["metrics"] = {k: None for k in episode["metrics"]} | {"scored": False}
 
 
+def _start_server(
+    task: Task,
+    run_dir: Path,
+    sock: str,
+    ws: Path,
+    ready: Path,
+    max_wall_s: float,
+    seed: int | None,
+    split: str | None,
+    unlock_token: str = "",
+) -> tuple[subprocess.Popen, str, str]:
+    """Start the task's episode server; returns it, the reference solution's token and the key that signs its verdict."""
+    py = sys.executable
+    server_cmd = [
+        py,
+        "-m",
+        "robouse.cli",
+        "serve",
+        "--task",
+        str(task.path),
+        "--run-dir",
+        str(run_dir),
+        "--socket",
+        sock,
+        "--workspace",
+        str(ws),
+        "--ready-file",
+        str(ready),
+        "--max-wall-s",
+        str(max_wall_s),
+    ]
+    if seed is not None:
+        server_cmd += ["--seed", str(seed)]
+    if split:
+        server_cmd += ["--split", split]
+    server_cmd.append("--secrets-stdin")
+    # the reference solution's token and the key that signs the verdict go to the server on its stdin: never in an
+    # environment or a command line, which other processes of this user can read
+    oracle_token, result_key = secrets.token_hex(16), secrets.token_hex(32)
+    # nor a provider key: the server calls no model, and other processes of this user may read its environment
+    server_env = {k: v for k, v in without_provider_keys(os.environ).items() if k != "ROBOUSE_ORACLE_TOKEN"}
+    with open(run_dir / "server.log", "w") as server_log:  # the child keeps its own copy of the handle
+        server = subprocess.Popen(
+            server_cmd, env=server_env, stdin=subprocess.PIPE, stdout=server_log, stderr=subprocess.STDOUT
+        )
+    assert server.stdin is not None
+    server_secrets = {"oracle_token": oracle_token, "result_key": result_key}
+    server.stdin.write(
+        json.dumps({**server_secrets, **({"unlock_token": unlock_token} if unlock_token else {})}).encode() + b"\n"
+    )
+    server.stdin.close()
+    return server, oracle_token, result_key
+
+
+def _base_env(
+    harness: str,
+    ws: Path,
+    sock: str,
+    tdir: Path,
+    plan: dict,
+    cap: float,
+    interface: str,
+    robot_framing: str,
+    reasoning_effort: str | None,
+    max_turns: int | None,
+    oracle_token: str,
+) -> dict[str, str]:
+    """The environment a harness builder starts from (harnesses.build), without `_ROBOUSE_TRIAL`."""
+    py = sys.executable
+    base_env = agent_env(dict(os.environ))
+    base_env["PATH"] = (
+        f"{ws / '.robouse' / 'bin'}:{Path(py).parent}:{base_env.get('PATH', '')}"
+        if harness == "oracle"
+        else f"{ws / '.robouse' / 'bin'}:{base_env.get('PATH', '')}"
+    )
+    base_env["ROBOUSE_SOCKET"] = sock
+    for k in (*sandbox.HOME_VARS, "SSH_AUTH_SOCK"):  # the runner's own config homes (a harness sets the agent's)
+        base_env.pop(k, None)  # and its SSH agent
+    base_env["_ROBOUSE_TRIAL_DIR"] = str(tdir)  # read and removed by the harness builder (model gateway)
+    base_env["_ROBOUSE_IMAGE_INPUT"] = "0" if plan["image_input"] is False else "1"
+    base_env["_ROBOUSE_SPEND_CAP_USD"] = str(cap)
+    base_env["PYTHONPATH"] = str(SRC) if harness == "oracle" else ""
+    base_env.pop("ROBOUSE_ORACLE_TOKEN", None)
+    if harness == "oracle":  # only the reference solution may see privileged state in vision tasks
+        base_env["ROBOUSE_ORACLE_TOKEN"] = oracle_token
+    base_env["ROBOUSE_INTERFACE"] = interface
+    if reasoning_effort:
+        base_env[harnesses.EFFORT_ENV] = reasoning_effort
+    if max_turns is not None and harness not in ("oracle", "noop"):  # those run no model, so take no turns
+        base_env[harnesses.MAX_TURNS_ENV] = str(max_turns)
+    base_env[harnesses.ROBOT_FRAMING_ENV] = robot_framing
+    return base_env
+
+
+def _sandbox(harness: str, launch: Any, ws: Path, sock: str, deny: list) -> str:
+    """Wrap the agent's command in the sandbox, denying it `deny` (and what its harness denies); returns the sandbox
+    recorded in config.json."""
+    if harness in ("oracle", "noop"):  # the trusted reference solution and the negative control
+        return "none"
+    ports = tuple(
+        int(m) for v in launch.env.values() for m in re.findall(r"//(?:127\.0\.0\.1|localhost):(\d+)", str(v))
+    )
+    deny = [*deny, *launch.deny]
+    own = sandbox.own_homes(launch.env)
+    launch.cmd, kind = sandbox.wrap(launch.cmd, ws, sock, deny, ports, own, launch.read_only)
+    if kind != "none":  # PATH entries the agent cannot read (e.g. `uvx`'s, in the uv cache)
+        launch.env["PATH"] = sandbox.reachable_path(launch.env.get("PATH", ""), deny, own)
+    return kind
+
+
+class _NoAgent(Exception):
+    """The trial's agent does not start (a plan-prefill plan phase ended without a plan, or failed)."""
+
+
 def run_trial(
     task: Task,
     harness: str,
@@ -621,7 +735,16 @@ def run_trial(
     reasoning_effort: str | None = None,
     robot_framing: str = "simulated",
     max_turns: int | None = None,
+    plan_prefill: Task | None = None,
+    plan_prefill_instruction: str = "",
 ) -> dict:
+    """One trial. `plan_prefill`: a plan-prefill trial (runner/plan_prefill.py), whose plan phase runs this text-only
+    export of `task` and whose execute phase resumes that session with `plan_prefill_instruction` after its prompt."""
+    if plan_prefill is not None:
+        from .plan_prefill import refusal
+
+        if why := refusal(task, plan_prefill, harness, plan_prefill_instruction, extra_instruction, prior_learnings):
+            raise ValueError(why)
     if why := harnesses.effort_refusal(harness, reasoning_effort):
         raise ValueError(why)
     if why := harnesses.robot_framing_refusal(harness, robot_framing):
@@ -632,8 +755,9 @@ def run_trial(
     requested = (harness, model)
     harness, model = plan["harness"], plan["model"] or ""
     job_dir.mkdir(parents=True, exist_ok=True)
-    if split or extra_instruction or prior_learnings:
-        task = _variant(task, split, extra_instruction, prior_learnings)
+    execute = plan_prefill_instruction if plan_prefill is not None else ""
+    if split or extra_instruction or prior_learnings or execute:
+        task = _variant(task, split, extra_instruction or execute, prior_learnings)
     interface = iface.resolve(task, interface)
     iface.check(harness, interface)
     trial_name = trial_name or f"{task.id}__{harness}__{uuid.uuid4().hex[:6]}"
@@ -683,54 +807,67 @@ def run_trial(
         "spend_cap_usd": None,  # set once the model gateway is up (harnesses on their own vendor are not capped)
         "provenance": provenance(),
     }
+    if plan_prefill is not None:  # the execute instruction is not an extra instruction: it follows the plan phase
+        cfg["plan_prefill"] = {
+            "plan_task_path": str(plan_prefill.path),
+            "plan_harness": "claude-code",
+            "instruction": plan_prefill_instruction,
+        }
     (tdir / "config.json").write_text(json.dumps(cfg, indent=2))
 
-    py = sys.executable
-    server_cmd = [
-        py,
-        "-m",
-        "robouse.cli",
-        "serve",
-        "--task",
-        str(task.path),
-        "--run-dir",
-        str(tdir / "episode"),
-        "--socket",
-        sock,
-        "--workspace",
-        str(ws),
-        "--ready-file",
-        str(ready),
-        "--max-wall-s",
-        str(timeout + 60),
-    ]
-    if seed is not None:
-        server_cmd += ["--seed", str(seed)]
-    if split:
-        server_cmd += ["--split", split]
-    server_cmd.append("--secrets-stdin")
-    # the reference solution's token and the key that signs the verdict go to the server on its stdin: never in an
-    # environment or a command line, which other processes of this user can read
-    oracle_token, result_key = secrets.token_hex(16), secrets.token_hex(32)
-    # nor a provider key: the server calls no model, and other processes of this user may read its environment
-    server_env = {k: v for k, v in without_provider_keys(os.environ).items() if k != "ROBOUSE_ORACLE_TOKEN"}
-    with open(tdir / "episode" / "server.log", "w") as server_log:  # the child keeps its own copy of the handle
-        server = subprocess.Popen(
-            server_cmd, env=server_env, stdin=subprocess.PIPE, stdout=server_log, stderr=subprocess.STDOUT
+    # a plan-prefill trial's plan phase: its own episode server (the text-only task) and the agent's first session
+    plan_rec: dict | None = None
+    interrupted = False
+    agent_timeout = timeout
+    agent_max_turns = max_turns
+    if plan_prefill is not None:
+        from .plan_prefill import run_plan_phase
+
+        try:
+            plan_rec = run_plan_phase(
+                plan_prefill,
+                tdir=tdir,
+                ws=ws,
+                job_dir=job_dir,
+                acting_task=task,
+                model=model,
+                image_plan=plan,
+                cap=cap,
+                timeout=timeout,
+                max_turns=max_turns,
+                seed=seed,
+                split=split,
+                reasoning_effort=reasoning_effort,
+                robot_framing=robot_framing,
+            )
+        except KeyboardInterrupt:
+            interrupted = True
+            interrupt_all()
+            plan_rec = {"proceed": False, "stop_text": "", "timed_out": False, "exception": None}
+        if plan_rec.get("proceed"):
+            agent_timeout = float(plan_rec["execute_timeout_s"])
+            agent_max_turns = plan_rec["execute_max_turns"]
+        cfg["plan_prefill"].update(
+            {k: plan_rec.get(k) for k in ("session_id", "num_turns", "agent_s", "outcome", "proceed", "stop_text")}
+            | {
+                "execute_timeout_s": plan_rec.get("execute_timeout_s"),
+                "execute_max_turns": plan_rec.get("execute_max_turns"),
+            }
         )
-    assert server.stdin is not None
-    server_secrets = {"oracle_token": oracle_token, "result_key": result_key}
-    server.stdin.write(
-        json.dumps({**server_secrets, **({"unlock_token": unlock_token} if unlock_token else {})}).encode() + b"\n"
+        (tdir / "config.json").write_text(json.dumps(cfg, indent=2))
+
+    server, oracle_token, result_key = _start_server(
+        task, tdir / "episode", sock, ws, ready, agent_timeout + 60, seed, split, unlock_token
     )
-    server.stdin.close()
     exc = None
     launch = None
     agent_rc = None
     timed_out = False
     budget_stop = None
-    interrupted = False
+    stop_text = ""  # the runner's text for an episode whose agent never started (a plan-prefill plan phase stopped)
     try:
+        if interrupted:
+            raise KeyboardInterrupt
         _wait_ready(
             ready, server, timeout=float(task.spec.get("ready_timeout_s", 300)), log=tdir / "episode" / "server.log"
         )
@@ -739,50 +876,49 @@ def run_trial(
         # no provider key or other credential reaches an agent: a harness adds its own vendor's login back; others use
         # the gateway. That includes the VLM grader's key (ROBOUSE_GRADER_API_KEY), which the episode server keeps for
         # `real.verdict: vlm`
-        base_env = agent_env(dict(os.environ))
-        base_env["PATH"] = (
-            f"{ws / '.robouse' / 'bin'}:{Path(py).parent}:{base_env.get('PATH', '')}"
-            if harness == "oracle"
-            else f"{ws / '.robouse' / 'bin'}:{base_env.get('PATH', '')}"
+        if plan_rec is not None and plan_rec.get("exception"):
+            exc = plan_rec["exception"]
+            raise _NoAgent
+        if plan_rec is not None and not plan_rec.get("proceed"):
+            # the runner's text says why (a plan phase out of time reads "timed out"); the execute agent never ran
+            stop_text = plan_rec["stop_text"]
+            raise _NoAgent
+        base_env = _base_env(
+            harness,
+            ws,
+            sock,
+            tdir,
+            plan,
+            cap,
+            interface,
+            robot_framing,
+            reasoning_effort,
+            agent_max_turns,
+            oracle_token,
         )
-        base_env["ROBOUSE_SOCKET"] = sock
-        for k in (*sandbox.HOME_VARS, "SSH_AUTH_SOCK"):  # the runner's own config homes (a harness sets the agent's)
-            base_env.pop(k, None)  # and its SSH agent
-        base_env["_ROBOUSE_TRIAL_DIR"] = str(tdir)  # read and removed by the harness builder (model gateway)
-        base_env["_ROBOUSE_IMAGE_INPUT"] = "0" if plan["image_input"] is False else "1"
-        base_env["_ROBOUSE_SPEND_CAP_USD"] = str(cap)
-        base_env["_ROBOUSE_TRIAL"] = json.dumps({"seed": seed, "split": split, "timeout_s": timeout})
-        base_env["PYTHONPATH"] = str(SRC) if harness == "oracle" else ""
-        base_env.pop("ROBOUSE_ORACLE_TOKEN", None)
-        if harness == "oracle":  # only the reference solution may see privileged state in vision tasks
-            base_env["ROBOUSE_ORACLE_TOKEN"] = oracle_token
-        base_env["ROBOUSE_INTERFACE"] = interface
-        if reasoning_effort:
-            base_env[harnesses.EFFORT_ENV] = reasoning_effort
-        if max_turns is not None and harness not in ("oracle", "noop"):  # those run no model, so take no turns
-            base_env[harnesses.MAX_TURNS_ENV] = str(max_turns)
-        base_env[harnesses.ROBOT_FRAMING_ENV] = robot_framing
+        base_env["_ROBOUSE_TRIAL"] = json.dumps({"seed": seed, "split": split, "timeout_s": agent_timeout})
+        if plan_rec is not None:  # the execute phase continues the plan phase's Claude Code session
+            base_env[harnesses.RESUME_ENV] = plan_rec["session_id"]
         launch = harnesses.build(harness, model, task.instruction, ws, task, base_env)
         if launch.stop_file is not None:  # a model gateway: it enforces the spend cap
             cfg["spend_cap_usd"] = cap or None
         if launch.config:
             cfg["harness_config"] = launch.config
         iface.apply(harness, launch, interface, ws, sock)
-        if harness in ("oracle", "noop"):  # the trusted reference solution and the negative control
-            cfg["sandbox"] = "none"
-        else:
-            ports = tuple(
-                int(m) for v in launch.env.values() for m in re.findall(r"//(?:127\.0\.0\.1|localhost):(\d+)", str(v))
-            )
-            deny = [job_dir, task.path, *launch.deny]
-            own = sandbox.own_homes(launch.env)
-            launch.cmd, cfg["sandbox"] = sandbox.wrap(launch.cmd, ws, sock, deny, ports, own, launch.read_only)
-            if cfg["sandbox"] != "none":  # PATH entries the agent cannot read (e.g. `uvx`'s, in the uv cache)
-                launch.env["PATH"] = sandbox.reachable_path(launch.env.get("PATH", ""), deny, own)
+        deny = [job_dir, task.path, *([plan_prefill.path] if plan_prefill is not None else [])]
+        cfg["sandbox"] = _sandbox(harness, launch, ws, sock, deny)
         # Claude Code reads its prompt on stdin, never from its command line (harnesses.prompt_to_stdin)
         launch.cmd, stdin_prompt = harnesses.prompt_to_stdin(launch.cmd)
         if stdin_prompt is not None and unlock_token:
             raise RuntimeError("a locked harness's top process cannot also take its prompt on stdin")
+        if plan_rec is not None:  # the execute phase's message: the scored task's prompt and the execute instruction
+            sent = stdin_prompt if stdin_prompt is not None else harnesses.claude_prompt(launch.cmd)
+            if sent is None:
+                sent = (launch.config or {}).get("prompt")
+            if not isinstance(sent, str) or not sent.rstrip().endswith(plan_prefill_instruction.strip()):
+                raise RuntimeError("the execute phase's prompt does not end with the execute instruction")
+            (tdir / "agent" / "execute-prompt.txt").write_text(sent)
+            cfg["plan_prefill"]["execute_prompt"] = sent
         # what the agent was given besides its prompt (the task.md body): the files in its workspace
         cfg["workspace_files"] = _workspace_files(ws)
         (tdir / "config.json").write_text(json.dumps(cfg, indent=2))
@@ -806,7 +942,7 @@ def run_trial(
                     raise KeyboardInterrupt
                 # stops the agent at the timeout, or when its model gateway reaches the trial's spend cap
                 # and at the turn cap, for a Codex agent (Claude Code stops itself at --max-turns)
-                agent_rc, timed_out = _wait_agent(agent, timeout, launch.stop_file, launch.turn_cap)
+                agent_rc, timed_out = _wait_agent(agent, agent_timeout, launch.stop_file, launch.turn_cap)
             except KeyboardInterrupt:
                 interrupted = True
                 interrupt_all()
@@ -820,6 +956,8 @@ def run_trial(
     except KeyboardInterrupt:  # before the agent started (e.g. while the simulator loads)
         interrupted = True
         interrupt_all()
+    except _NoAgent:
+        pass
     except Exception as e:  # noqa: BLE001 - an infrastructure failure, recorded in result.json
         exc = f"{type(e).__name__}: {e}"
     finally:
@@ -838,7 +976,9 @@ def run_trial(
                 _send(
                     {
                         "op": "give_up",
-                        "text": f"{RUNNER_PREFIX} spend cap reached"
+                        "text": stop_text
+                        if stop_text
+                        else f"{RUNNER_PREFIX} spend cap reached"
                         if budget_stop
                         else f"{RUNNER_PREFIX} agent timed out"
                         if timed_out
@@ -881,6 +1021,10 @@ def run_trial(
         refused = 1  # steps on an episode its harness never unlocked: not a result either
         exc = "IntegrityError: the scored episode took steps although its harness never unlocked it"
     turn_cap = _turn_cap_record(tdir, cfg, launch)
+    if plan_rec is not None and plan_rec.get("turn_cap_reached"):  # the plan phase used the trial's turns
+        turn_cap = {"max_turns": max_turns, "method": "claude-code --max-turns", "reached": True, "phase": "plan"}
+    elif turn_cap is not None and plan_rec is not None:  # the execute phase's cap is what the plan phase left
+        turn_cap = {**turn_cap, "max_turns": max_turns, "execute_max_turns": agent_max_turns}
     capped = bool(turn_cap and turn_cap.get("reached"))
     # a harness stopped at the spend cap or at its turn cap did not fail
     if exc is None and not timed_out and not budget_stop and not capped:
@@ -950,6 +1094,26 @@ def run_trial(
         # the agent turn cap: whether the agent reached it (it then ends as "agent exited without robo done")
         "turn_cap": turn_cap,
     }
+    if plan_rec is not None:  # the plan phase: its own record; its agent time counts against the trial's
+        res["plan_prefill"] = {
+            k: plan_rec.get(k)
+            for k in (
+                "proceed",
+                "stop_text",
+                "outcome",
+                "session_id",
+                "num_turns",
+                "agent_s",
+                "agent_return_code",
+                "timed_out",
+                "turn_cap_reached",
+                "plan_chars",
+                "execute_timeout_s",
+                "execute_max_turns",
+                "exception",
+                "cost",
+            )
+        }
     if launch and isinstance(launch.helper, dict):
         res["proxy_stats"] = launch.helper
     if launch is not None and launch.record is not None:
