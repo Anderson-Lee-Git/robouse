@@ -41,8 +41,10 @@ NATIVE_VENDORS = {
     "program": "anthropic",
     "program-codex": "openai",
     "gemini-cli": "gemini",
+    "antigravity-cli": "antigravity",
 }
-FIRST_PARTY_IMAGE_PROVIDERS = {"anthropic", "openai", "gemini"}
+# (antigravity: the models Google's Antigravity CLI offers on a Google Account's plan, reached only by that CLI)
+FIRST_PARTY_IMAGE_PROVIDERS = {"anthropic", "openai", "gemini", "antigravity"}
 
 # GLM-5.3 on the Z.ai Coding Plan, through BenchFlow's `glm` provider: the key in GLM_API_KEY and the plan's
 # OpenAI-compatible endpoint in GLM_BASE_URL (BenchFlow has no default for it; ZAI_CODING_PLAN_URL is the endpoint of a
@@ -62,6 +64,7 @@ DEFAULT_MODELS = {
     "claude-code": "claude-sonnet-5",
     "codex": "gpt-6-astra",
     "gemini-cli": "gemini-4-argon",
+    "antigravity-cli": "gemini-4-neon",
     "mini-swe-agent": ZAI_CODING_PLAN_MODEL,
     "dimcode": ZAI_CODING_PLAN_MODEL,
     "aspire": "claude-sonnet-5",
