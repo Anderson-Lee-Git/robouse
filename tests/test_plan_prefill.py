@@ -201,11 +201,12 @@ def test_refusals(tmp_path) -> None:
     acting, planning = _tasks(tmp_path)
     assert refusal(acting, planning, "claude-code", INSTRUCTION, "", None) is None
     assert refusal(acting, planning, "program", INSTRUCTION, "", None) is None
+    assert refusal(acting, planning, "antigravity-cli", INSTRUCTION, "", None) is None
     assert "codex" in refusal(acting, planning, "codex", INSTRUCTION, "", None)
     assert "instruction" in refusal(acting, planning, "claude-code", " ", "", None)
     assert "extra" in refusal(acting, planning, "claude-code", INSTRUCTION, "be careful", None)
     assert "separate" in refusal(acting, acting, "claude-code", INSTRUCTION, "", None)
-    with pytest.raises(ValueError, match="resumes a Claude Code session"):
+    with pytest.raises(ValueError, match="resumes the plan phase's session"):
         run_trial(
             acting, "codex", "gpt-5", tmp_path / "job", plan_prefill=planning, plan_prefill_instruction=INSTRUCTION
         )
@@ -221,6 +222,8 @@ def test_the_cli_takes_both_options_together(tmp_path) -> None:
     ns.plan_prefill_instruction = INSTRUCTION
     assert _plan_prefill_refusal(ns) == 0
     ns.harness = "antigravity-cli"
+    assert _plan_prefill_refusal(ns) == 0
+    ns.harness = "codex"
     assert _plan_prefill_refusal(ns) == 2
 
 
@@ -249,3 +252,161 @@ def test_the_prompt_is_found_inside_the_sandbox_wrapper() -> None:
     assert harnesses.claude_prompt(["bwrap", "--ro-bind", "/a", "/a", "--", "/usr/bin/claude", *bare[1:]]) == "TASK"
     assert harnesses.claude_prompt(["bwrap", "-p", "x", "--", "codex", "exec"]) is None
     assert harnesses.prompt_to_stdin(["bwrap", "--", *bare]) == (["bwrap", "--", *bare], None)
+
+
+# ---- antigravity-cli: agy keeps its conversations in the trial's home and resumes one by id (`--conversation`) ----
+
+FAKE_AGY = r"""#!/usr/bin/env python3
+import json, os, subprocess, sys, uuid
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("1.5.20"); sys.exit(0)
+if args == ["models"]:
+    print("gemini-4-neon"); sys.exit(0)
+home = os.environ["HOME"]
+convs = os.path.join(home, ".gemini", "antigravity-cli", "conversations")
+os.makedirs(convs, exist_ok=True)
+hooks = json.load(open(os.path.join(home, ".gemini", "config", "hooks.json")))["robouse"]
+def hook(event, payload):
+    out = subprocess.run(hooks[event][0]["command"], shell=True, input=json.dumps(payload), capture_output=True,
+                         text=True).stdout
+    return json.loads(out or "{}")
+cid = args[args.index("--conversation") + 1] if "--conversation" in args else str(uuid.uuid4())
+db = os.path.join(convs, cid + ".db")
+if "--conversation" in args and not os.path.exists(db):
+    print(json.dumps({"event": "result", "result": {"conversation_id": cid, "status": "ERROR", "error": "no such"}}))
+    sys.exit(1)
+history = json.load(open(db)) if os.path.exists(db) else []
+prompt = args[args.index("-p") + 1]
+history.append({"prompt": prompt, "args": args})
+json.dump(history, open(db, "w"))
+with open(os.environ["FAKE_AGY_LOG"], "a") as log:
+    log.write(json.dumps({"conversation": cid, "prompt": prompt, "args": args, "cwd": os.getcwd(),
+                          "earlier": len(history) - 1}) + "\n")
+def emit(ev):
+    print(json.dumps(ev), flush=True)
+emit({"event": "init", "conversation_id": cid, "init": {"model": "gemini-4-neon", "cwd": os.getcwd(), "tools": []}})
+turns = 2 if len(history) == 1 else 3
+for n in range(turns):  # agy numbers each invocation's model requests from 0
+    hook("PreInvocation", {"invocationNum": n})
+cmd = ["robo", "done", "PLAN: open the fridge, then put the milk in"] if len(history) == 1 else ["robo", "done", "ok"]
+subprocess.run(cmd, capture_output=True)
+emit({"event": "result", "result": {"conversation_id": cid, "status": "SUCCESS", "response": "ok",
+                                    "num_turns": sum(2 if i == 0 else 3 for i in range(len(history)))}})
+"""
+
+
+def _agy_login(home: Path) -> Path:
+    import base64
+
+    from robouse.harnesses import antigravity_cli as agy
+
+    enc = lambda d: base64.urlsafe_b64encode(json.dumps(d).encode()).rstrip(b"=").decode()
+    tok = {
+        "access_token": "ya29.x",
+        "refresh_token": "1//x",
+        "id_token": f"{enc({'a': 1})}.{enc({'email': 'r@e.st'})}.s",
+    }
+    (home / agy.TOKEN).parent.mkdir(parents=True, exist_ok=True)
+    (home / agy.TOKEN).write_text(json.dumps(tok))
+    (home / agy.SCOPE).parent.mkdir(parents=True, exist_ok=True)
+    (home / agy.SCOPE).write_text("user-scope")
+    return home
+
+
+@pytest.fixture
+def fake_agy(tmp_path, monkeypatch):
+    from robouse.harnesses import antigravity_cli as agy
+
+    for var in (*agy.API_KEY_VARS, "ROBOUSE_AGY_BIN", "ROBOUSE_AGY_STALL_S"):
+        monkeypatch.delenv(var, raising=False)
+    bin_dir = tmp_path / "agy-bin"
+    bin_dir.mkdir()
+    (bin_dir / "agy").write_text(FAKE_AGY)
+    (bin_dir / "agy").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{__import__('os').environ['PATH']}")
+    monkeypatch.setenv(agy.HOME_VAR, str(_agy_login(tmp_path / "agy-login")))
+    monkeypatch.setenv(agy.ACCOUNT_VAR, "r@e.st")
+    monkeypatch.setenv("ROBOUSE_SANDBOX", "0")
+    log = tmp_path / "agy-log.jsonl"
+    monkeypatch.setenv("FAKE_AGY_LOG", str(log))
+    return log
+
+
+def test_antigravity_cli_plans_as_a_text_trial_then_resumes_the_conversation(tmp_path, fake_agy) -> None:
+    acting, planning = _tasks(tmp_path)
+    res = run_trial(
+        acting,
+        "antigravity-cli",
+        "gemini-4-neon",
+        tmp_path / "job",
+        timeout=600,
+        max_turns=400,
+        reasoning_effort="medium",
+        plan_prefill=planning,
+        plan_prefill_instruction=INSTRUCTION,
+    )
+    assert res["exception"] is None and res["outcome"] == "done", res
+    tdir = tmp_path / "job" / res["trial"]
+    calls = _log(fake_agy)
+    assert len(calls) == 2 and calls[0]["conversation"] == calls[1]["conversation"] and calls[1]["earlier"] == 1
+    assert calls[0]["cwd"] == calls[1]["cwd"]
+
+    # phase 1: exactly what an antigravity-cli trial of the plan task gives agy
+    plain = run_trial(
+        planning,
+        "antigravity-cli",
+        "gemini-4-neon",
+        tmp_path / "plain",
+        timeout=600,
+        max_turns=400,
+        reasoning_effort="medium",
+    )
+    assert plain["exception"] is None
+    only = _log(fake_agy)[2]
+    assert calls[0]["prompt"] == only["prompt"] == (tdir / "plan" / "agent" / "prompt.txt").read_text()
+    assert "--conversation" not in calls[0]["args"]
+
+    def norm(call: dict) -> list[str]:
+        return [x.replace(call["cwd"], "WS") for x in call["args"]]
+
+    assert norm(calls[0]) == norm(only)
+
+    # phase 2: the same conversation by id, the scored prompt plus the instruction, the turns the plan phase left
+    a = calls[1]["args"]
+    assert a[a.index("--conversation") + 1] == calls[0]["conversation"] and "--continue" not in a
+    assert a[a.index("--effort") + 1] == "medium"
+    sent = (tdir / "agent" / "execute-prompt.txt").read_text()
+    assert calls[1]["prompt"] == sent and sent.rstrip().endswith(INSTRUCTION) and "robot does not move" not in sent
+    cfg = json.loads((tdir / "config.json").read_text())
+    pp = cfg["plan_prefill"]
+    assert pp["plan_harness"] == "antigravity-cli" and pp["num_turns"] == 2 and pp["execute_max_turns"] == 398
+    assert pp["session_id"] == calls[0]["conversation"]
+    hooks = cfg["harness_config"]
+    assert hooks["agent_max_turns"] == 398 and hooks["resume"] == calls[0]["conversation"]
+    result = json.loads((tdir / "result.json").read_text())
+    assert result["turn_cap"]["model_requests_started"] == 3 and result["turn_cap"]["max_turns"] == 400
+    assert (tdir / "agent" / "plan.md").read_text().startswith("PLAN: open the fridge")
+    from robouse.harnesses import antigravity_cli as agy
+
+    plan_hooks = (tdir / "plan" / "agent" / agy.HOOK_LOG).read_text().splitlines()
+    exec_hooks = (tdir / "agent" / agy.HOOK_LOG).read_text().splitlines()
+    assert len(plan_hooks) == 2 and len(exec_hooks) == 3  # each phase keeps its own hook log
+
+
+def test_an_antigravity_cli_plan_phase_that_uses_every_turn_leaves_none(tmp_path, fake_agy) -> None:
+    acting, planning = _tasks(tmp_path)
+    res = run_trial(
+        acting,
+        "antigravity-cli",
+        "gemini-4-neon",
+        tmp_path / "job",
+        timeout=600,
+        max_turns=2,
+        plan_prefill=planning,
+        plan_prefill_instruction=INSTRUCTION,
+    )
+    tdir = tmp_path / "job" / res["trial"]
+    result = json.loads((tdir / "result.json").read_text())
+    assert res["exception"] is None and len(_log(fake_agy)) == 1
+    assert "every turn" in result["episode"]["agent_text"] and result["turn_cap"]["phase"] == "plan"

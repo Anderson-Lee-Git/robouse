@@ -24,7 +24,7 @@ Options:
 - `--seed 3`: another object and goal layout, where the backend supports it.
 - `--extra-instruction TEXT`: text appended to the instruction.
 - `--prior-learnings FILE`: markdown appended to the instruction, for example from `robouse summarize TRIAL`.
-- `--plan-prefill DIR --plan-prefill-instruction TEXT`: run the trial in one Claude Code session in two phases: first the task of the same id in `DIR` (a text-only copy whose plan is the text of `robo done`, saved as `agent/plan.md`), then the scored task, resumed in the same session with its prompt followed by `TEXT`. Both phases share the turn cap and wall clock. `claude-code` and `program` only.
+- `--plan-prefill DIR --plan-prefill-instruction TEXT`: run the trial in one agent session in two phases: first the task of the same id in `DIR` (a text-only copy whose plan is the text of `robo done`, saved as `agent/plan.md`), then the scored task, resumed in the same session with its prompt followed by `TEXT`. Both phases share the turn cap and wall clock. `claude-code`, `program` (both resume with `claude --resume`) and `antigravity-cli` (resumes with `agy --conversation <id>`, the plan phase's explicit conversation id, in the trial's agy home, which the execute phase keeps; the turn-cap hook counts the plan phase's model requests; the stall watchdog applies to each phase's process) only.
 
 ## Gemini 4 Argon
 

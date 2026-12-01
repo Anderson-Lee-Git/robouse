@@ -96,8 +96,8 @@ def _trial_opts(p: argparse.ArgumentParser, many: bool) -> None:
     p.add_argument(
         "--plan-prefill",
         metavar="DIR",
-        help="a plan-prefill trial: first the agent plans on a text-only export of the task, then the same Claude Code "
-        "session executes it (claude-code and program); DIR is "
+        help="a plan-prefill trial: first the agent plans on a text-only export of the task, then the same "
+        "session executes it (claude-code, program and antigravity-cli); DIR is "
         + ("the task root of the text-only exports, one per task id" if many else "the text-only export's folder"),
     )
     p.add_argument(
@@ -305,7 +305,7 @@ def _plan_prefill_refusal(a: argparse.Namespace) -> int:
         return 2
     if a.plan_prefill and a.harness not in EXECUTE_HARNESSES:
         print(
-            f"robouse: --plan-prefill resumes a Claude Code session: use {' or '.join(EXECUTE_HARNESSES)}, "
+            f"robouse: --plan-prefill resumes the plan phase's session: use {' or '.join(EXECUTE_HARNESSES)}, "
             f"not {a.harness}",
             file=sys.stderr,
         )

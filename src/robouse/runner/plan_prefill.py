@@ -3,15 +3,17 @@
 A plan-prefill trial is one agent session in two phases, in one trial folder:
 
   1. plan: the agent gets the plan task (a text-only export of the same task: the robot does not move, the plan is the
-     text of `robo done`) exactly as a trial of that task would get it: the same Claude Code command, prompt, tools
-     and workspace. Its episode server runs that task; its output goes to <trial>/plan/, the plan to agent/plan.md.
-  2. execute: the runner starts the scored task's episode server from the same reset and resumes the same Claude Code
-     session (`claude --resume <session>`), whose new message is the scored task's own prompt followed by the
-     execute instruction (recorded in agent/execute-prompt.txt). The session's earlier turns, including the plan, stay
-     in the agent's context.
+     text of `robo done`) exactly as a trial of that task would get it: the same command, prompt, tools and workspace
+     (Claude Code for claude-code and program, agy for antigravity-cli). Its episode server runs that task; its output
+     goes to <trial>/plan/, the plan to agent/plan.md.
+  2. execute: the runner starts the scored task's episode server from the same reset and resumes the same session
+     (`claude --resume <session>`, `agy --conversation <id>`), whose new message is the scored task's own prompt
+     followed by the execute instruction (recorded in agent/execute-prompt.txt). The session's earlier turns,
+     including the plan, stay in the agent's context.
 
-The plan phase counts against the trial's budgets: the execute phase gets the agent turns (Claude Code's num_turns) and
-the agent wall clock the plan phase left. When the plan phase ends without a plan the execute phase does not start: the
+The plan phase counts against the trial's budgets: the execute phase gets the agent turns (the plan phase's model
+requests: Claude Code's num_turns, agy's PreInvocation count) and the agent wall clock the plan phase left. agy's
+no-output watchdog (ROBOUSE_AGY_STALL_S) applies to each phase's invocation on its own. When the plan phase ends without a plan the execute phase does not start: the
 scored episode is closed with a runner text that says why (the agent gave up, timed out or exited without `robo done`).
 
   <trial>/plan/config.json           the plan task, as a trial of it would record it
@@ -38,9 +40,15 @@ from ..core.protocol import RUNNER_PREFIX
 from ..harnesses import interface as iface
 from ..tasks import Task
 
-PLAN_HARNESS = "claude-code"  # the plan phase's agent: a Text trial's
-# harnesses whose execute phase can resume the plan phase's Claude Code session (their agent is Claude Code)
-EXECUTE_HARNESSES = ("claude-code", "program")
+# the harnesses whose execute phase can resume the plan phase's session, and the plan phase's harness for each (a Text
+# trial's: program's agent is Claude Code)
+PLAN_HARNESSES = {"claude-code": "claude-code", "program": "claude-code", "antigravity-cli": "antigravity-cli"}
+EXECUTE_HARNESSES = tuple(PLAN_HARNESSES)
+PLAN_HARNESS = "claude-code"  # (the Claude one)
+
+
+def plan_harness(harness: str) -> str:
+    return PLAN_HARNESSES[harness]
 
 
 def refusal(
@@ -48,9 +56,7 @@ def refusal(
 ) -> str | None:
     """Why this trial cannot run as a plan-prefill trial, or None."""
     if harness not in EXECUTE_HARNESSES:
-        return (
-            f"--plan-prefill resumes a Claude Code session: it runs with {', '.join(EXECUTE_HARNESSES)}, not {harness}"
-        )
+        return f"--plan-prefill resumes the plan phase's session: it runs with {', '.join(EXECUTE_HARNESSES)}, not {harness}"
     if not instruction.strip():
         return "--plan-prefill needs --plan-prefill-instruction (the message that tells the agent to execute its plan)"
     if extra or learnings:
@@ -69,6 +75,7 @@ def run_plan_phase(
     ws: Path,
     job_dir: Path,
     acting_task: Task,
+    harness: str,
     model: str,
     image_plan: dict,
     cap: float,
@@ -84,6 +91,8 @@ def run_plan_phase(
     is an infrastructure failure of the plan phase (the trial then has no result)."""
     from ..agent_cli import _send
     from . import trial as T
+
+    PLAN_HARNESS = plan_harness(harness)
 
     pdir = tdir / "plan"
     for sub in ("agent", "episode", "artifacts"):
@@ -127,17 +136,19 @@ def run_plan_phase(
         base_env["_ROBOUSE_TRIAL"] = json.dumps({"seed": seed, "split": split, "timeout_s": timeout})
         launch = harnesses.build(PLAN_HARNESS, model, plan_task.instruction, ws, plan_task, base_env)
         if launch.stop_file is not None:
-            raise RuntimeError("the plan phase runs Claude Code on its own login only, not through a model gateway")
+            raise RuntimeError("the plan phase runs its agent on its own login only, not through a model gateway")
         if launch.config:
             pcfg["harness_config"] = launch.config
         iface.apply(PLAN_HARNESS, launch, interface, ws, sock)
         # the agent sees neither the job, nor either task folder
         pcfg["sandbox"] = T._sandbox(PLAN_HARNESS, launch, ws, sock, [job_dir, plan_task.path, acting_task.path])
-        # as a trial of the plan task: on stdin, or (in the sandbox) on the wrapped command line
+        # as a trial of the plan task: on stdin, or (in the sandbox, and for agy) on the wrapped command line
         launch.cmd, stdin_prompt = harnesses.prompt_to_stdin(launch.cmd)
         prompt = stdin_prompt if stdin_prompt is not None else harnesses.claude_prompt(launch.cmd)
         if prompt is None:
-            raise RuntimeError("the plan phase's Claude Code command has no prompt")
+            raise RuntimeError(f"the plan phase's {PLAN_HARNESS} command has no prompt")
+        if launch.turn_cap is not None:  # agy's turn cap reads the hook log and this phase's stream
+            launch.turn_cap.stream = pdir / "agent" / "stdout.jsonl"
         (pdir / "agent" / "prompt.txt").write_text(prompt)
         pcfg["workspace_files"] = T._workspace_files(ws)
         (pdir / "config.json").write_text(json.dumps(pcfg, indent=2))
@@ -158,7 +169,7 @@ def run_plan_phase(
             try:
                 if T.INTERRUPTED.is_set():
                     raise KeyboardInterrupt
-                agent_rc, timed_out = T._wait_agent(agent, timeout, None, None)
+                agent_rc, timed_out = T._wait_agent(agent, timeout, None, launch.turn_cap)
             except KeyboardInterrupt:
                 T.interrupt_all()
                 try:
@@ -192,6 +203,10 @@ def run_plan_phase(
         except subprocess.TimeoutExpired:
             server.kill()
             server.wait()
+        for src, dst in (launch.notes.get("collect") or []) if launch else []:  # agy's hook log, with its phase
+            where = ws / ".robouse" / src
+            if where.is_file():
+                shutil.copy(where, pdir / dst)
         for name in ("socket", "ready"):  # the execute phase's server writes its own
             (ws / ".robouse" / name).unlink(missing_ok=True)
         for f in sorted((ws / "observations").glob("*.png")):  # the execute phase's server numbers its images anew
@@ -203,14 +218,27 @@ def run_plan_phase(
     final = T._final_result(pdir, PLAN_HARNESS)
     from ..harnesses import turncap
 
+    if PLAN_HARNESS == "antigravity-cli":  # the conversation and its model requests (the hook's count)
+        from ..harnesses.antigravity_cli import flat_event
+
+        flat = flat_event(final) if final else {}
+        cap_rec = launch.turn_cap.record() if launch is not None and launch.turn_cap is not None else {}
+        session = flat.get("conversation_id") if flat.get("status") == "SUCCESS" else None
+        turns = (cap_rec.get("model_requests_started") if cap_rec.get("hook_events") else None) or flat.get("num_turns")
+        cap_reached = bool(cap_rec.get("reached"))
+        rec["turn_cap"] = cap_rec or None
+    else:
+        session, turns, cap_reached = (final or {}).get("session_id"), (final or {}).get("num_turns"), None
+        cap_reached = turncap.claude_cap_reached(final)
     rec.update(
         agent_s=round(t_agent, 1),
         agent_return_code=agent_rc,
         timed_out=timed_out,
         outcome=episode.get("outcome"),
-        session_id=(final or {}).get("session_id"),
-        num_turns=(final or {}).get("num_turns"),
-        turn_cap_reached=turncap.claude_cap_reached(final),
+        session_id=session,
+        num_turns=turns,
+        plan_harness=PLAN_HARNESS,
+        turn_cap_reached=cap_reached,
         harness_config=pcfg.get("harness_config"),
         sandbox=pcfg.get("sandbox"),
     )
@@ -248,7 +276,7 @@ def run_plan_phase(
     elif episode.get("outcome") != "done":
         rec["stop_text"] = f"{RUNNER_PREFIX} agent exited without robo done in the plan phase"
     elif not rec["session_id"] or not isinstance(turns, int):
-        rec["exception"] = "PlanPhaseError: the plan phase's Claude Code stream names no session to resume"
+        rec["exception"] = f"PlanPhaseError: the plan phase's {PLAN_HARNESS} stream names no session to resume"
     elif max_turns is not None and turns >= max_turns:
         rec["stop_text"] = f"{RUNNER_PREFIX} agent exited without robo done: the plan phase used every turn"
         rec["turn_cap_reached"] = True

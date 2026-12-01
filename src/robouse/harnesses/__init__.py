@@ -80,7 +80,7 @@ EFFORT_ENV = "_ROBOUSE_REASONING_EFFORT"  # runner to builder; never in the agen
 # without them, approximately from its --json stream (recorded as not enforced)
 MAX_TURNS_ENV = "_ROBOUSE_MAX_TURNS"
 # a plan-prefill trial's execute phase (runner/plan_prefill.py): the Claude Code session of its plan phase, which the
-# agent resumes (`--resume`). Runner to builder only; never in the agent's environment
+# agent resumes (Claude Code `--resume`, agy `--conversation`). Runner to builder only; never in the agent's environment
 RESUME_ENV = "_ROBOUSE_RESUME_SESSION"
 # what else sets Claude Code's effort or thinking: never inherited from the runner's shell, so a trial's effort is the
 # one its config.json records (Claude Code's default when none is given)
@@ -613,8 +613,9 @@ def build(harness: str, model: str, prompt: str, workspace: Path, task, base_env
     for k in (*PRIVATE_ENV, EFFORT_ENV, ROBOT_FRAMING_ENV, MAX_TURNS_ENV, RESUME_ENV):  # never in the agent's env
         launch.env.pop(k, None)
     if resume := base_env.get(RESUME_ENV):  # a plan-prefill execute phase: the agent continues the plan's session
-        if (_flag(launch.cmd, "--resume") or launch.config.get("resume")) != resume:
-            raise RuntimeError(f"{harness} did not resume the plan phase's Claude Code session")
+        resumed = _flag(launch.cmd, "--resume") or _flag(launch.cmd, "--conversation") or launch.config.get("resume")
+        if resumed != resume:
+            raise RuntimeError(f"{harness} did not resume the plan phase's session")
     if turns := base_env.get(MAX_TURNS_ENV):
         check_max_turns(harness, launch, int(turns))
     # a harness whose top process is a driver (program) records the effort it passed to its agent in its config
@@ -679,9 +680,10 @@ def prompt_to_stdin(cmd: list[str]) -> tuple[list[str], str | None]:
     return [*cmd[: i + 1], *cmd[i + 2 :]], str(cmd[i + 1])
 
 
-def claude_prompt(cmd: list[str]) -> str | None:
-    """The `-p` prompt argument of the Claude Code command inside `cmd` (bare, or wrapped in the sandbox), or None."""
-    i = next((j for j, a in enumerate(cmd) if Path(str(a)).name == "claude"), None)
+def claude_prompt(cmd: list[str], programs: tuple[str, ...] = ("claude", "agy")) -> str | None:
+    """The `-p` prompt argument of the Claude Code (or agy) command inside `cmd` (bare, behind agy's terminal driver, or
+    wrapped in the sandbox), or None."""
+    i = next((j for j, a in enumerate(cmd) if Path(str(a)).name in programs), None)
     if i is None or "-p" not in cmd[i:]:
         return None
     k = cmd.index("-p", i)

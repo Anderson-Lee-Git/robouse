@@ -741,7 +741,7 @@ def run_trial(
     """One trial. `plan_prefill`: a plan-prefill trial (runner/plan_prefill.py), whose plan phase runs this text-only
     export of `task` and whose execute phase resumes that session with `plan_prefill_instruction` after its prompt."""
     if plan_prefill is not None:
-        from .plan_prefill import refusal
+        from .plan_prefill import plan_harness, refusal
 
         if why := refusal(task, plan_prefill, harness, plan_prefill_instruction, extra_instruction, prior_learnings):
             raise ValueError(why)
@@ -810,7 +810,7 @@ def run_trial(
     if plan_prefill is not None:  # the execute instruction is not an extra instruction: it follows the plan phase
         cfg["plan_prefill"] = {
             "plan_task_path": str(plan_prefill.path),
-            "plan_harness": "claude-code",
+            "plan_harness": plan_harness(harness),
             "instruction": plan_prefill_instruction,
         }
     (tdir / "config.json").write_text(json.dumps(cfg, indent=2))
@@ -830,6 +830,7 @@ def run_trial(
                 ws=ws,
                 job_dir=job_dir,
                 acting_task=task,
+                harness=harness,
                 model=model,
                 image_plan=plan,
                 cap=cap,
@@ -897,7 +898,7 @@ def run_trial(
             oracle_token,
         )
         base_env["_ROBOUSE_TRIAL"] = json.dumps({"seed": seed, "split": split, "timeout_s": agent_timeout})
-        if plan_rec is not None:  # the execute phase continues the plan phase's Claude Code session
+        if plan_rec is not None:  # the execute phase continues the plan phase's session (Claude Code's or agy's)
             base_env[harnesses.RESUME_ENV] = plan_rec["session_id"]
         launch = harnesses.build(harness, model, task.instruction, ws, task, base_env)
         if launch.stop_file is not None:  # a model gateway: it enforces the spend cap
@@ -1022,7 +1023,12 @@ def run_trial(
         exc = "IntegrityError: the scored episode took steps although its harness never unlocked it"
     turn_cap = _turn_cap_record(tdir, cfg, launch)
     if plan_rec is not None and plan_rec.get("turn_cap_reached"):  # the plan phase used the trial's turns
-        turn_cap = {"max_turns": max_turns, "method": "claude-code --max-turns", "reached": True, "phase": "plan"}
+        turn_cap = {
+            **(plan_rec.get("turn_cap") or {"method": "claude-code --max-turns"}),
+            "max_turns": max_turns,
+            "reached": True,
+            "phase": "plan",
+        }
     elif turn_cap is not None and plan_rec is not None:  # the execute phase's cap is what the plan phase left
         turn_cap = {**turn_cap, "max_turns": max_turns, "execute_max_turns": agent_max_turns}
     capped = bool(turn_cap and turn_cap.get("reached"))
