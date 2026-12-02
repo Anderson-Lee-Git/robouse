@@ -66,10 +66,9 @@ from . import credentials
 CLAUDE_TOOLS = "Bash,Read,Write,Edit,Glob,Grep"
 # Codex offers its model a web search tool unless told not to (0.155 and later: on by default)
 CODEX_WEB_SEARCH = 'web_search="disabled"'
-# reasoning effort (`--reasoning-effort`): Claude Code's `--effort` levels; only claude-code (and plugins that extend its
-# launch) take it, since a setting a harness ignored would be recorded as if it had applied
+# reasoning effort (`--reasoning-effort`): only harnesses that explicitly forward and record the setting take it
 EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
-EFFORT_HARNESSES = ("claude-code", "program", "antigravity-cli")
+EFFORT_HARNESSES = ("claude-code", "program", "antigravity-cli", "codex")
 ROBOT_FRAMING_ENV = "_ROBOUSE_ROBOT_FRAMING"  # runner to builder only
 ROBOT_FRAMINGS = ("simulated", "real")
 ROBOT_FRAMING_HARNESSES = ("claude-code", "codex", "program", "program-codex", "antigravity-cli")
@@ -79,9 +78,10 @@ EFFORT_ENV = "_ROBOUSE_REASONING_EFFORT"  # runner to builder; never in the agen
 # Codex has no such option: the runner enforces the same count through Codex's model-request hooks (turncap.py), or,
 # without them, approximately from its --json stream (recorded as not enforced)
 MAX_TURNS_ENV = "_ROBOUSE_MAX_TURNS"
-# a plan-prefill trial's execute phase (runner/plan_prefill.py): the Claude Code session of its plan phase, which the
-# agent resumes (Claude Code `--resume`, agy `--conversation`). Runner to builder only; never in the agent's environment
+# a plan-prefill trial's execute phase (runner/plan_prefill.py): the plan session, resumed by Claude Code `--resume`,
+# agy `--conversation`, or Codex `exec resume`. Runner to builder only; never in the agent's environment
 RESUME_ENV = "_ROBOUSE_RESUME_SESSION"
+RESUME_HOME_ENV = "_ROBOUSE_RESUME_CODEX_HOME"
 # what else sets Claude Code's effort or thinking: never inherited from the runner's shell, so a trial's effort is the
 # one its config.json records (Claude Code's default when none is given)
 CLAUDE_THINKING_VARS = (
@@ -155,10 +155,12 @@ def _codex_cmd(
     workspace: Path,
     extra: tuple[str, ...] | list[str] = (),
     prefix: str = PROMPT_PREFIX,
+    resume: str = "",
 ) -> list[str]:
     return [
         "codex",
         "exec",
+        *(["resume"] if resume else []),
         "--json",
         "--skip-git-repo-check",
         "--dangerously-bypass-approvals-and-sandbox",
@@ -167,8 +169,7 @@ def _codex_cmd(
         *extra,
         "-m",
         model,
-        "-C",
-        str(workspace),
+        *([resume] if resume else ["-C", str(workspace)]),
         prefix + prompt,
     ]
 
@@ -271,7 +272,13 @@ def _codex(model, prompt, workspace, task, env, prefix: str = PROMPT_PREFIX) -> 
 
     prefix = frame_prompt(prefix, env.pop(ROBOT_FRAMING_ENV, "simulated"))
     turns = env.pop(MAX_TURNS_ENV, "")
+    resume = env.pop(RESUME_ENV, "")
+    resume_home = env.pop(RESUME_HOME_ENV, "")
+    effort = env.pop(EFFORT_ENV, "")
+    effort_flags = ["-c", f'model_reasoning_effort="{effort}"'] if effort else []
     if model and (ref := _via_gateway("codex", model)) is not None:
+        if resume:
+            raise ValueError("a plan-prefill trial resumes Codex on its own login only")
         home = credentials.clean_codex_home("# model provider: the trial's gateway, set on the command line\n")
         try:
             gw = _gateway(ref, env, GATEWAY_PROTOCOLS["codex"])
@@ -301,12 +308,23 @@ def _codex(model, prompt, workspace, task, env, prefix: str = PROMPT_PREFIX) -> 
             gw.stop()
             credentials.remove_trial_home(home)
             raise
-        launch = _gateway_launch(gw, ref, _codex_cmd(prompt, gw.model, workspace, [*cfg, *flags], prefix), env)
+        launch = _gateway_launch(
+            gw, ref, _codex_cmd(prompt, gw.model, workspace, [*cfg, *flags, *effort_flags], prefix), env
+        )
+        launch.config["effort"] = effort or None
         launch.stop = _removing(home, launch.stop, tc)
         return _with_turn_cap(launch, tc, home)
     m = (model or "gpt-6-astra").removeprefix("openai/")
     key = os.environ.get("OPENAI_API_KEY", "")
-    env["CODEX_HOME"] = home = credentials.clean_codex_home(api_key=key)
+    if resume:
+        if key or not resume_home or Path(resume_home).parent != credentials.trial_homes():
+            raise ValueError("Codex resume requires the same private subscription home")
+        if not (Path(resume_home) / "auth.json").is_file():
+            raise ValueError("the planning phase's Codex home is unavailable")
+        home = resume_home
+    else:
+        home = credentials.clean_codex_home(api_key=key)
+    env["CODEX_HOME"] = home
     if key:
         env["CODEX_API_KEY"] = key
     try:
@@ -315,7 +333,11 @@ def _codex(model, prompt, workspace, task, env, prefix: str = PROMPT_PREFIX) -> 
         credentials.remove_trial_home(home)
         raise
     launch = Launch(
-        _codex_cmd(prompt, m, workspace, flags, prefix=prefix), env, stop=_removing(home, None, tc), notes={"model": m}
+        _codex_cmd(prompt, m, workspace, [*flags, *effort_flags], prefix=prefix, resume=resume),
+        env,
+        stop=_removing(home, None, tc),
+        notes={"model": m},
+        config={"prompt": prefix + prompt, "resume": resume or None, "effort": effort or None},
     )
     return _with_turn_cap(launch, tc, home)
 
@@ -610,7 +632,7 @@ def build(harness: str, model: str, prompt: str, workspace: Path, task, base_env
             if isinstance(launch.config.get("prompt"), str):
                 if not launch.config["prompt"].startswith("You are controlling a real robot."):
                     launch.config["prompt"] = frame_prompt(launch.config["prompt"], framing)
-    for k in (*PRIVATE_ENV, EFFORT_ENV, ROBOT_FRAMING_ENV, MAX_TURNS_ENV, RESUME_ENV):  # never in the agent's env
+    for k in (*PRIVATE_ENV, EFFORT_ENV, ROBOT_FRAMING_ENV, MAX_TURNS_ENV, RESUME_ENV, RESUME_HOME_ENV):
         launch.env.pop(k, None)
     if resume := base_env.get(RESUME_ENV):  # a plan-prefill execute phase: the agent continues the plan's session
         resumed = _flag(launch.cmd, "--resume") or _flag(launch.cmd, "--conversation") or launch.config.get("resume")

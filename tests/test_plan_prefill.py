@@ -202,13 +202,19 @@ def test_refusals(tmp_path) -> None:
     assert refusal(acting, planning, "claude-code", INSTRUCTION, "", None) is None
     assert refusal(acting, planning, "program", INSTRUCTION, "", None) is None
     assert refusal(acting, planning, "antigravity-cli", INSTRUCTION, "", None) is None
-    assert "codex" in refusal(acting, planning, "codex", INSTRUCTION, "", None)
+    assert refusal(acting, planning, "codex", INSTRUCTION, "", None) is None
+    assert "program-codex" in refusal(acting, planning, "program-codex", INSTRUCTION, "", None)
     assert "instruction" in refusal(acting, planning, "claude-code", " ", "", None)
     assert "extra" in refusal(acting, planning, "claude-code", INSTRUCTION, "be careful", None)
     assert "separate" in refusal(acting, acting, "claude-code", INSTRUCTION, "", None)
     with pytest.raises(ValueError, match="resumes the plan phase's session"):
         run_trial(
-            acting, "codex", "gpt-5", tmp_path / "job", plan_prefill=planning, plan_prefill_instruction=INSTRUCTION
+            acting,
+            "gemini-cli",
+            "gemini",
+            tmp_path / "job",
+            plan_prefill=planning,
+            plan_prefill_instruction=INSTRUCTION,
         )
 
 
@@ -224,7 +230,7 @@ def test_the_cli_takes_both_options_together(tmp_path) -> None:
     ns.harness = "antigravity-cli"
     assert _plan_prefill_refusal(ns) == 0
     ns.harness = "codex"
-    assert _plan_prefill_refusal(ns) == 2
+    assert _plan_prefill_refusal(ns) == 0
 
 
 def test_the_resume_flag_reaches_claude_code_and_program(tmp_path, monkeypatch) -> None:

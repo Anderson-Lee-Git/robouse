@@ -2,7 +2,7 @@
 never printed or written to a trial folder.
 
   claude-code   ANTHROPIC_API_KEY, else CLAUDE_CODE_OAUTH_TOKEN (from `claude setup-token`)
-  codex         OPENAI_API_KEY, else a private copy of ~/.codex/auth.json (from `codex login`)
+  codex         OPENAI_API_KEY, else a private copy of CODEX_HOME/auth.json (default ~/.codex; from `codex login`)
   gemini-cli    GEMINI_API_KEY (a Gemini API key; Gemini CLI's own Google login is not used)
   antigravity-cli  the Google Account login under ROBOUSE_AGY_HOME, verified as ROBOUSE_AGY_ACCOUNT (a subscription;
                 API keys are refused; antigravity_cli.py)
@@ -51,11 +51,11 @@ def clean_codex_home(extra_config: str = "", api_key: str = "") -> str:
     auth.json. The caller removes it when the trial ends (`remove_trial_home`).
 
     With `extra_config` (a custom provider) the home gets no login at all. Otherwise it is logged in with `api_key`
-    (`codex login --with-api-key`, written into this home only), else it gets a private copy of ~/.codex/auth.json
-    (never a link, never written back). When a Codex account pool is configured (ROBOUSE_CODEX_AUTH_DIR) it is used
-    instead of ~/.codex: one persistent home per account, seeded once and shared by the trials on that account, so each
-    OAuth session has a single refresh owner."""
-    pool = _maintainer.codex_accounts() if not extra_config and not api_key else []
+    (`codex login --with-api-key`, written into this home only), else it gets a private copy of CODEX_HOME/auth.json
+    (default ~/.codex; never a link, never written back). Without an explicit CODEX_HOME, an optional account pool
+    (ROBOUSE_CODEX_AUTH_DIR) takes precedence over ~/.codex: one persistent home per account, seeded once and shared
+    by the trials on that account, so each OAuth session has a single refresh owner."""
+    pool = _maintainer.codex_accounts() if not extra_config and not api_key and not os.environ.get("CODEX_HOME") else []
     if pool:
         acct = pool[next(_codex_rr) % len(pool)]
         d = config.cache_dir() / f"codex-home-{acct.stem}"
@@ -67,7 +67,8 @@ def clean_codex_home(extra_config: str = "", api_key: str = "") -> str:
         return str(d)
     trial_homes().mkdir(parents=True, exist_ok=True)
     d = Path(tempfile.mkdtemp(prefix="codex-home-", dir=trial_homes()))  # private to this user (0700)
-    auth, dst = Path.home() / ".codex" / "auth.json", d / "auth.json"
+    source = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
+    auth, dst = source / "auth.json", d / "auth.json"
     (d / "config.toml").write_text('model_reasoning_effort = "medium"\n' + extra_config)
     if extra_config:
         return str(d)
@@ -141,8 +142,9 @@ def have_gemini() -> bool:
 
 
 def have_codex() -> bool:
+    source = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
     return bool(
         os.environ.get("OPENAI_API_KEY")
-        or (Path.home() / ".codex" / "auth.json").exists()
-        or _maintainer.codex_accounts()
+        or (source / "auth.json").exists()
+        or (not os.environ.get("CODEX_HOME") and _maintainer.codex_accounts())
     )

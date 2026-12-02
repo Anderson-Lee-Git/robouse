@@ -46,7 +46,7 @@ def _engine_opts(p: argparse.ArgumentParser) -> None:
         "--reasoning-effort",
         metavar="LEVEL",
         help="the model's reasoning effort, recorded in config.json: low, medium, high, xhigh or max "
-        "(claude-code and harnesses that extend it; default: the harness's own)",
+        "(claude-code, program, antigravity-cli and codex; default: the harness's own)",
     )
     p.add_argument("--job-name", help=argparse.SUPPRESS)
 
@@ -97,7 +97,7 @@ def _trial_opts(p: argparse.ArgumentParser, many: bool) -> None:
         "--plan-prefill",
         metavar="DIR",
         help="a plan-prefill trial: first the agent plans on a text-only export of the task, then the same "
-        "session executes it (claude-code, program and antigravity-cli); DIR is "
+        "session executes it (claude-code, program, antigravity-cli and codex); DIR is "
         + ("the task root of the text-only exports, one per task id" if many else "the text-only export's folder"),
     )
     p.add_argument(

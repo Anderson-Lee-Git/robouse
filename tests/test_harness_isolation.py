@@ -648,7 +648,8 @@ def test_reasoning_effort_is_refused_where_it_would_not_apply() -> None:
     assert harnesses.effort_refusal("claude-code", None) is None
     assert harnesses.effort_refusal("claude-code", "medium") is None
     assert "must be one of low, medium, high, xhigh, max" in harnesses.effort_refusal("claude-code", "huge")
-    assert "not codex" in harnesses.effort_refusal("codex", "medium")
+    assert harnesses.effort_refusal("codex", "medium") is None
+    assert "not gemini-cli" in harnesses.effort_refusal("gemini-cli", "medium")
 
 
 def test_a_job_at_another_reasoning_effort_is_not_resumed(tmp_path) -> None:
@@ -681,6 +682,7 @@ def test_each_codex_trial_gets_its_own_home(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("ROBOUSE_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
     monkeypatch.setattr(_maintainer, "codex_accounts", lambda: [])
     monkeypatch.setattr(harnesses, "_via_gateway", lambda h, m: None)
     ws = tmp_path / "ws"
