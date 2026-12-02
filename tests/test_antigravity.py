@@ -469,6 +469,33 @@ def test_the_driver_stops_a_silent_agy(tmp_path) -> None:
     assert b"printed nothing for 2 s" in out.stderr
 
 
+def _robo_then(tmp_path: Path, robo_s: float, after: str) -> str:
+    """A silent agy stand-in that runs a `robo` command for robo_s seconds, then does `after`."""
+    robo = tmp_path / "bin" / "robo"
+    robo.parent.mkdir()
+    robo.write_text(f"import time\ntime.sleep({robo_s})\n")
+    return (
+        "import json, subprocess, sys, time\n"
+        "print(json.dumps({'event': 'init'}), flush=True)\n"
+        f"subprocess.run([sys.executable, {str(robo)!r}, 'act'])\n" + after
+    )
+
+
+def test_the_driver_waits_for_a_running_robo_command(tmp_path) -> None:
+    after = "print(json.dumps({'event': 'result', 'status': 'SUCCESS'}), flush=True)\n"
+    out = _driver(tmp_path, _robo_then(tmp_path, 8, after), stall=2)
+    assert out.returncode == 0, out.stderr
+    assert b"while a robo command ran; waiting for it" in out.stderr
+    assert b"printed nothing for 2 s (the print-mode hang" not in out.stderr
+
+
+def test_the_driver_still_stops_a_silent_agy_after_its_robo_command(tmp_path) -> None:
+    t0 = time.time()
+    out = _driver(tmp_path, _robo_then(tmp_path, 4, "time.sleep(600)\n"), stall=2)
+    assert out.returncode == 124 and 4 < time.time() - t0 < 30
+    assert b"printed nothing for 2 s (the print-mode hang" in out.stderr
+
+
 def test_a_terminal_is_what_the_stand_in_needs(tmp_path) -> None:
     """Without the driver the stand-in hangs, as agy's print mode may: the driver is what makes it run."""
     exe = tmp_path / "agy"

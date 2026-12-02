@@ -49,7 +49,11 @@ TTY: agy's print mode has been reported to hang, or drop its stdout, without a t
 agy therefore runs under a pseudo-terminal (`DRIVER_SOURCE`): a small stdlib driver gives it one, copies its
 stream-json events to the trial's stdout (each stamped with `robouse_t`, its arrival time) and everything else to
 stderr, ends it once it has printed its result, and
-stops it after ROBOUSE_AGY_STALL_S seconds (default 900; 0 turns it off) without any output.
+stops it after ROBOUSE_AGY_STALL_S seconds (default 900; 0 turns it off) without any output while no `robo` command it
+started is running. agy runs a long command in the background and prints nothing while it waits, and a single `robo`
+command can legitimately take longer than that (an `act` while the liquid solver works through a spill), so the time a
+`robo` descendant of agy, or a `robo` process working in agy's directory, is alive does not count as silence; the agent
+wall clock still bounds the episode. The driver notes on stderr when it waited for one.
 
 The trajectory is agy's stream-json output (agent/stdout.jsonl), converted by runner/atif.py.
 
@@ -212,6 +216,39 @@ signal.signal(signal.SIGTERM, lambda *a: (stop(), sys.exit(143)))
 signal.signal(signal.SIGINT, lambda *a: (stop(), sys.exit(130)))
 out, err = sys.stdout.buffer, sys.stderr.buffer
 buf, last, result_at, note = b"", time.time(), None, None
+busy, scanned, waited = 0.0, 0.0, False
+gap = min(10.0, stall / 2)
+here = os.getcwd()
+def robo_running():
+    """A `robo` command started by agy (its descendant, or working in agy's directory) is still running."""
+    parent, robo = {}, []
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        p = int(name)
+        try:
+            with open(f"/proc/{p}/stat", "rb") as f:
+                stat = f.read()
+            parent[p] = int(stat[stat.rindex(b")") + 2 :].split()[1])
+            with open(f"/proc/{p}/cmdline", "rb") as f:
+                argv = f.read().split(b"\0")[:2]
+        except (OSError, ValueError, IndexError):
+            continue
+        if any(os.path.basename(a) == b"robo" for a in argv):
+            robo.append(p)
+    for p in robo:
+        q, hops = parent.get(p), 0
+        while q and hops < 64:
+            if q == proc.pid:
+                return True
+            q, hops = parent.get(q), hops + 1
+        try:
+            cwd = os.readlink(f"/proc/{p}/cwd")
+        except OSError:
+            continue
+        if cwd == here or cwd.startswith(here.rstrip("/") + "/"):
+            return True
+    return False
 def line_out(raw):
     global result_at
     text = ANSI.sub(b"", raw).replace(b"\r", b"").strip()
@@ -252,7 +289,15 @@ while True:
         note = "robouse: agy printed its result but did not exit within 30 s; stopped"
         stop()
         result_at = now + 1e9
-    elif stall > 0 and result_at is None and now - last > stall and proc.poll() is None:
+    if stall > 0 and result_at is None and now - last > gap and now - scanned >= gap:
+        scanned = now
+        if robo_running():
+            busy = now
+            if not waited and now - last > stall:
+                waited = True
+                err.write(f"robouse: agy printed nothing for {int(stall)} s while a robo command ran; waiting for it\n".encode())
+                err.flush()
+    if stall > 0 and result_at is None and now - max(last, busy) > stall and proc.poll() is None:
         note = f"robouse: agy printed nothing for {int(stall)} s (the print-mode hang without a terminal?); stopped"
         stop()
         last = now + 1e9
