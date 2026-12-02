@@ -898,8 +898,10 @@ def run_trial(
             oracle_token,
         )
         base_env["_ROBOUSE_TRIAL"] = json.dumps({"seed": seed, "split": split, "timeout_s": agent_timeout})
-        if plan_rec is not None:  # the execute phase continues the plan phase's session (Claude Code's or agy's)
+        if plan_rec is not None:  # the execute phase continues the plan phase's session
             base_env[harnesses.RESUME_ENV] = plan_rec["session_id"]
+            if plan_rec.get("codex_home"):
+                base_env[harnesses.RESUME_HOME_ENV] = plan_rec["codex_home"]
         launch = harnesses.build(harness, model, task.instruction, ws, task, base_env)
         if launch.stop_file is not None:  # a model gateway: it enforces the spend cap
             cfg["spend_cap_usd"] = cap or None
@@ -1004,6 +1006,8 @@ def run_trial(
             server.wait()
         if launch is not None and launch.stop is not None:
             launch.stop()  # the model gateway: its request log is summarized into proxy_stats
+        if plan_rec is not None and plan_rec.get("codex_home"):
+            harnesses.credentials.remove_trial_home(plan_rec["codex_home"])
 
     interrupted = interrupted or INTERRUPTED.is_set()
     episode, verified = _verdict(tdir / "episode" / "result.json", result_key)

@@ -4,15 +4,15 @@ A plan-prefill trial is one agent session in two phases, in one trial folder:
 
   1. plan: the agent gets the plan task (a text-only export of the same task: the robot does not move, the plan is the
      text of `robo done`) exactly as a trial of that task would get it: the same command, prompt, tools and workspace
-     (Claude Code for claude-code and program, agy for antigravity-cli). Its episode server runs that task; its output
+     (Claude Code for claude-code and program, agy for antigravity-cli, Codex for codex). Its episode server runs that task; its output
      goes to <trial>/plan/, the plan to agent/plan.md.
   2. execute: the runner starts the scored task's episode server from the same reset and resumes the same session
-     (`claude --resume <session>`, `agy --conversation <id>`), whose new message is the scored task's own prompt
+     (`claude --resume <session>`, `agy --conversation <id>`, `codex exec resume <thread-id>`), whose new message is the scored task's own prompt
      followed by the execute instruction (recorded in agent/execute-prompt.txt). The session's earlier turns,
      including the plan, stay in the agent's context.
 
 The plan phase counts against the trial's budgets: the execute phase gets the agent turns (the plan phase's model
-requests: Claude Code's num_turns, agy's PreInvocation count) and the agent wall clock the plan phase left. agy's
+requests: Claude Code's num_turns, agy's PreInvocation count, Codex's hooks or recorded stream fallback) and the agent wall clock the plan phase left. agy's
 no-output watchdog (ROBOUSE_AGY_STALL_S) applies to each phase's invocation on its own. When the plan phase ends without a plan the execute phase does not start: the
 scored episode is closed with a runner text that says why (the agent gave up, timed out or exited without `robo done`).
 
@@ -35,14 +35,19 @@ import time
 import uuid
 from pathlib import Path
 
-from .. import harnesses
+from .. import _maintainer, harnesses
 from ..core.protocol import RUNNER_PREFIX
 from ..harnesses import interface as iface
 from ..tasks import Task
 
 # the harnesses whose execute phase can resume the plan phase's session, and the plan phase's harness for each (a Text
 # trial's: program's agent is Claude Code)
-PLAN_HARNESSES = {"claude-code": "claude-code", "program": "claude-code", "antigravity-cli": "antigravity-cli"}
+PLAN_HARNESSES = {
+    "claude-code": "claude-code",
+    "program": "claude-code",
+    "antigravity-cli": "antigravity-cli",
+    "codex": "codex",
+}
 EXECUTE_HARNESSES = tuple(PLAN_HARNESSES)
 PLAN_HARNESS = "claude-code"  # (the Claude one)
 
@@ -57,6 +62,12 @@ def refusal(
     """Why this trial cannot run as a plan-prefill trial, or None."""
     if harness not in EXECUTE_HARNESSES:
         return f"--plan-prefill resumes the plan phase's session: it runs with {', '.join(EXECUTE_HARNESSES)}, not {harness}"
+    if harness == "codex":
+        for key in ("OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"):
+            if os.environ.get(key):
+                return f"Codex Plan Prefill requires a subscription login; unset {key}"
+        if not os.environ.get("CODEX_HOME") and _maintainer.codex_accounts():
+            return "Codex Plan Prefill requires a private login copy; select CODEX_HOME instead of an account pool"
     if not instruction.strip():
         return "--plan-prefill needs --plan-prefill-instruction (the message that tells the agent to execute its plan)"
     if extra or learnings:
@@ -146,6 +157,8 @@ def run_plan_phase(
         launch.cmd, stdin_prompt = harnesses.prompt_to_stdin(launch.cmd)
         prompt = stdin_prompt if stdin_prompt is not None else harnesses.claude_prompt(launch.cmd)
         if prompt is None:
+            prompt = launch.config.get("prompt")
+        if prompt is None:
             raise RuntimeError(f"the plan phase's {PLAN_HARNESS} command has no prompt")
         if launch.turn_cap is not None:  # agy's turn cap reads the hook log and this phase's stream
             launch.turn_cap.stream = pdir / "agent" / "stdout.jsonl"
@@ -182,6 +195,8 @@ def run_plan_phase(
                 t_agent = time.time() - t0
                 T._ACTIVE_AGENTS.discard(agent.pid)
     except KeyboardInterrupt:
+        if PLAN_HARNESS == "codex" and launch is not None and launch.stop is not None:
+            launch.stop()
         raise
     except Exception as e:  # noqa: BLE001 - an infrastructure failure of the plan phase, recorded by the trial
         rec["exception"] = f"{type(e).__name__}: {e}"
@@ -227,6 +242,34 @@ def run_plan_phase(
         turns = (cap_rec.get("model_requests_started") if cap_rec.get("hook_events") else None) or flat.get("num_turns")
         cap_reached = bool(cap_rec.get("reached"))
         rec["turn_cap"] = cap_rec or None
+    elif PLAN_HARNESS == "codex":
+        stream = pdir / "agent" / "stdout.jsonl"
+        sessions = []
+        if stream.is_file():
+            with stream.open() as lines:
+                for line in lines:
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(event, dict) and event.get("type") == "thread.started":
+                        sessions.append(event.get("thread_id"))
+        session = sessions[0] if len(sessions) == 1 else None
+        tc = launch.turn_cap if launch is not None else None
+        if tc is not None:
+            tc.count.read(stream)
+        cap_rec = tc.record() if tc is not None else {}
+        if cap_rec.get("hook_events"):
+            turns = cap_rec["model_requests_completed"]
+        else:
+            turns = cap_rec["stream_answers"] if tc is not None else turncap.StreamCount().read(stream)
+        cap_reached = bool(cap_rec.get("reached"))
+        rec["turn_cap"] = cap_rec
+        rec["codex_home"] = launch.env.get("CODEX_HOME") if launch is not None else None
+        # Preserve the private session, but stop this phase's hook server before
+        # the execute phase installs the remaining turn budget in the same home.
+        if tc is not None:
+            tc.close()
     else:
         session, turns, cap_reached = (final or {}).get("session_id"), (final or {}).get("num_turns"), None
         cap_reached = turncap.claude_cap_reached(final)
