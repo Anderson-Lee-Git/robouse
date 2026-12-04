@@ -4,6 +4,10 @@ Notable changes to the `robouse` package, newest first. Versions follow [semanti
 
 ## Unreleased
 
+### Fixed
+
+- `result.json` records the policy's whole `robo done` / `robo give-up` text as `agent_text`, and a plan-prefill trial's `agent/plan.md` the whole plan; both were cut at 4,000 characters (`episode/trace.jsonl` already kept the request whole). Nothing the agent sees changes (`core/session.py`).
+
 ### Security
 
 - The sandbox denies Embodied Playground's simulation package where `ROBOUSE_EMBODIED_PLAYGROUND_SOURCE` puts it, on macOS and Linux, as it denies Robo Use's cache, its default place: the embodied-playground worker imports it.

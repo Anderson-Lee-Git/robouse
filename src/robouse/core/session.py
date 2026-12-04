@@ -277,7 +277,7 @@ class Episode:
         if op in ("done", "give_up"):
             return {
                 "ok": True,
-                "result": self.finish("done" if op == "done" else "gave_up", str(req.get("text", ""))[:4000]),
+                "result": self.finish("done" if op == "done" else "gave_up", str(req.get("text", ""))),
             }
         return {"ok": False, "error": f"unknown op {op!r}"}
 
