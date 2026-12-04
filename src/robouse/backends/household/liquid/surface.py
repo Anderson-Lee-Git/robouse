@@ -58,16 +58,19 @@ def names(source: str | None = None) -> tuple[str, str, str]:
     return n, n, n
 
 
-def add_to_spec(spec, rgba, source: str | None = None) -> None:
+def add_to_spec(spec, rgba, source: str | None = None, max_verts: int = MAX_VERTS) -> None:
     """Add the surface mesh, its material and its visual-only world geom to a scene MjSpec (before compile): the
-    single liquid surface (source None) or one source's own surface."""
+    single liquid surface (source None) or one source's own surface, with capacity for max_verts vertices (the liquid
+    block's surface_max_verts; (max_verts - 2) % 64 == 0)."""
     import mujoco
 
     MESH, GEOM, MATERIAL = names(source)
     for coll in (spec.meshes, spec.geoms, spec.materials):
         if any((el.name or "") == MESH for el in coll):
             raise ValueError(f"the scene already has a {MESH} element")
-    v, f = placeholder()
+    if max_verts < 66 or (max_verts - 2) % 64:
+        raise ValueError(f"liquid surface capacity {max_verts} is not 2 more than a positive multiple of 64")
+    v, f = placeholder(max_verts)
     mesh = spec.add_mesh()
     mesh.name = MESH
     mesh.uservert = v.ravel().astype(np.float32).tolist()

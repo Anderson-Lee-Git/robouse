@@ -126,9 +126,9 @@ class Extension:
             _INITIAL[cfg.initial_state.sha256] = np.asarray(x, float)
         if cfg.per_source_colour:
             for name, rgba in cfg.source_rgba().items():
-                add_to_spec(spec, rgba, source=name)
+                add_to_spec(spec, rgba, source=name, max_verts=cfg.surface_max_verts)
         else:
-            add_to_spec(spec, cfg.material.rgba)
+            add_to_spec(spec, cfg.material.rgba, max_verts=cfg.surface_max_verts)
 
     # ---- construction ------------------------------------------------------------------------------------------------
     def __init__(self, world, config):

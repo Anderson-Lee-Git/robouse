@@ -104,6 +104,16 @@ corner it stops, so a crease resolves in two contacts and a corner in three. Con
 only (zero restitution, no added tangential damping), and a step still in contact after max_contacts still raises.
 A package without the key runs bit-identically to a robouse without it; a robouse without it refuses the key as an
 unknown domain field.
+
+Optional top-level `surface_max_verts` (any contract; absent = DEFAULT_SURFACE_MAX_VERTS = 120002, the fixed capacity
+before the option) is the vertex capacity of every rendered liquid surface mesh (the single `liquid/surface`, or each
+source's own `liquid/surface/<source>`), an integer in [DEFAULT_SURFACE_MAX_VERTS, MAX_SURFACE_MAX_VERTS] with
+(V - 2) % 64 == 0 (the compiled placeholder is a 64-segment UV sphere with exactly V vertices). A reconstructed surface
+with more vertices than the capacity is still an error: a truncated surface is never shown. A large spill (a whole
+bottle spread thinly over a counter and the floor) can reconstruct to more than 120002 vertices; a scene that can make
+one opts in to a larger capacity. Below the default capacity the drawn surface is the same: unused capacity is faces
+collapsed onto one vertex (zero area, not drawn). A package without the key compiles and renders bit-identically to a
+robouse without it; a robouse without it refuses the key as an unknown field of the liquid block.
 """
 
 from __future__ import annotations
@@ -129,6 +139,8 @@ MAX_MAX_CONTACTS = 16
 MAX_CONTACT_TOLERANCE_M = 1e-6  # upper bound of the opt-in domain.contact_tolerance_m (static shell contact)
 MAX_FLOOR_FRICTION = 2.0  # upper bound of the opt-in domain.floor_friction (Coulomb coefficient)
 FLOOR_CONTACT_BAND = 1.1  # a particle centre within this many radii of the floor top touches the floor
+DEFAULT_SURFACE_MAX_VERTS = 64 * 1875 + 2  # 120002: surface mesh capacity when surface_max_verts is absent
+MAX_SURFACE_MAX_VERTS = 64 * 31250 + 2  # 2000002: upper bound of the opt-in surface_max_verts
 _NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\-/]{0,127}")
 _FILE = re.compile(r"liquid/[A-Za-z0-9_.\-]{1,96}\.npy")
 
@@ -301,6 +313,7 @@ class LiquidConfig:
     contact_tolerance_m: float = 0.0  # opt-in domain.contact_tolerance_m; 0 is the exact shell contact test
     floor_friction: float = 0.0  # opt-in domain.floor_friction; 0 is no floor friction (step skipped)
     crease_contacts: bool = False  # opt-in domain.crease_contacts; False is the newest-plane projection
+    surface_max_verts: int = DEFAULT_SURFACE_MAX_VERTS  # opt-in surface_max_verts; each surface mesh's capacity
 
     @property
     def device(self) -> str:
@@ -340,7 +353,7 @@ KEYS = {
 
 def parse(d) -> LiquidConfig:
     """The validated configuration, or LiquidConfigError naming the first problem."""
-    d = _obj(d, "the liquid block", KEYS)
+    d = _obj(d, "the liquid block", KEYS, {"surface_max_verts"})
     if d["contract"] not in CONTRACTS:
         _fail(f"contract must be one of {list(CONTRACTS)} (the liquid contracts this backend implements)")
     contract = d["contract"]
@@ -561,6 +574,14 @@ def parse(d) -> LiquidConfig:
     if sleep in ("containers", "containers_after_reset") and any(s.container is None for s in sources):
         _fail(f"sleep {sleep} needs container sources only")
 
+    surface_max_verts = DEFAULT_SURFACE_MAX_VERTS
+    if "surface_max_verts" in d:
+        surface_max_verts = _int(
+            d["surface_max_verts"], "surface_max_verts", DEFAULT_SURFACE_MAX_VERTS, MAX_SURFACE_MAX_VERTS
+        )
+        if (surface_max_verts - 2) % 64:
+            _fail("surface_max_verts must be 2 more than a multiple of 64")
+
     init = None
     if d["initial_state"] is not None:
         it = _obj(d["initial_state"], "initial_state", {"file", "sha256", "frame"})
@@ -584,6 +605,7 @@ def parse(d) -> LiquidConfig:
         contact_tolerance_m=contact_tolerance,
         floor_friction=floor_friction,
         crease_contacts=crease_contacts,
+        surface_max_verts=surface_max_verts,
         containers=tuple(containers),
         boundaries=tuple(boundaries),
         surface=surface,
