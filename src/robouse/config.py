@@ -96,6 +96,13 @@ ENV: dict[str, str] = {
     "<cache>/household/menagerie; `python -m robouse.backends.household.assets fetch` fills it)",
     "ROBOUSE_HOUSEHOLD_PYTHON": "Interpreter (or wrapper, e.g. one that runs it on a compute allocation) of the household "
     "simulation worker; unset: the simulation runs in the episode server's process",
+    "ROBOUSE_HOUSEHOLD_RENDERER": "household camera renderer: osmesa (default, MuJoCo's renderer) or cycles (Blender "
+    "Cycles, opt-in; a task spec's `renderer` takes precedence); agents never see it",
+    "ROBOUSE_HOUSEHOLD_BLENDER": "the Blender executable for household Cycles rendering (required when it is on)",
+    "ROBOUSE_HOUSEHOLD_CYCLES_DEVICE": "household Cycles device: cpu (default) or gpu (OptiX, else CUDA)",
+    "ROBOUSE_HOUSEHOLD_CYCLES_THREADS": "household Cycles CPU render threads (default: the CPUs the process may use)",
+    "ROBOUSE_HOUSEHOLD_CYCLES_WORKDIR": "scratch folder for household Cycles scene files (default: cycles-work/ in the "
+    "episode's run folder, else a temporary folder); removed when the episode closes",
     "ROBOUSE_RLEBENCH_PYTHON": "Python of the RLE-Bench virtualenv (default <cache>/rlebench-venv/bin/python)",
     "ROBOUSE_CAPX_PYTHON": "Python of the CaP-X virtualenv (default <cache>/capx-venv/bin/python)",
     "ROBOUSE_CAPX_LIBERO_PYTHON": "Python of the CaP-X LIBERO virtualenv (default <cache>/capx-libero-venv/bin/python)",
@@ -243,6 +250,11 @@ PUBLIC = frozenset(
         "ROBOUSE_STATE_TRACE",
         "ROBOUSE_HOUSEHOLD_PYTHON",
         "ROBOUSE_HOUSEHOLD_ASSETS",
+        "ROBOUSE_HOUSEHOLD_RENDERER",
+        "ROBOUSE_HOUSEHOLD_BLENDER",
+        "ROBOUSE_HOUSEHOLD_CYCLES_DEVICE",
+        "ROBOUSE_HOUSEHOLD_CYCLES_THREADS",
+        "ROBOUSE_HOUSEHOLD_CYCLES_WORKDIR",
         "ROBOUSE_RLEBENCH_PYTHON",
         "ROBOUSE_CAPX_PYTHON",
         "ROBOUSE_CAPX_LIBERO_PYTHON",
