@@ -358,9 +358,10 @@ class HouseholdBackend(Backend):
                 self.sim.tracer = None
 
     def _cycles_render(self) -> dict:
-        from .cycles import condition
+        from .cycles import condition, device
 
-        return {**RENDER, "renderer": "cycles", "cycles": {**condition(), "timing": self.sim.cycles_summary()}}
+        cycles = {**condition(), "device": device(), "timing": self.sim.cycles_summary()}  # device: recorded only
+        return {**RENDER, "renderer": "cycles", "cycles": cycles}
 
     def mj_model_data(self):
         return self.sim.model, self.sim.data

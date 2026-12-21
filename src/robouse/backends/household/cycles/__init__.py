@@ -19,7 +19,8 @@ the far plane come from the same frustum MuJoCo renders with, the pose from the 
 size is the backend's (640x480). Projection matrices given to the policy are unchanged.
 
 The Cycles settings below are a versioned rendering condition (`CYCLES_VERSION`): changing any of them, or the
-Blender release, is a new version. Lights are mapped from MuJoCo's fixed-function lights by `LIGHT_MAPPING`; MuJoCo's
+Blender release, is a new version. The device (CPU or GPU) is recorded with each episode but is not part of the
+condition: it changes render time, not the condition's version. Lights are mapped from MuJoCo's fixed-function lights by `LIGHT_MAPPING`; MuJoCo's
 ambient term has no counterpart (Cycles' global illumination replaces it). Not supported: packages whose physics
 extensions draw into the renderer (`before_render`, e.g. a liquid surface), height fields, skins and flexes; the
 backend refuses them before the episode starts.
@@ -139,14 +140,13 @@ def threads() -> int:
         return max(1, os.cpu_count() or 1)
 
 
-def condition(dev: str | None = None) -> dict:
-    """The rendering condition record of a Cycles episode (session summary `render.cycles`; the launcher's protocol
-    record carries the same)."""
+def condition() -> dict:
+    """The rendering condition of a Cycles episode (session summary `render.cycles`; the launcher's protocol record
+    carries its name and version). The device is not part of it: the session summary records it beside it."""
     return {
         "renderer": "cycles",
         "version": CYCLES_VERSION,
         "blender": BLENDER_VERSION,
-        "device": dev or device(),
         "settings": dict(SETTINGS),
         "lights": dict(LIGHT_MAPPING),
         "materials": dict(MATERIAL_MAPPING),

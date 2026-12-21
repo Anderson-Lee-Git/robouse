@@ -100,6 +100,16 @@ def test_renderer_choice(pkg, monkeypatch):
         _renderer({"renderer": "egl"})
 
 
+def test_condition_leaves_the_device_out(monkeypatch):
+    from robouse.backends.household import cycles
+
+    monkeypatch.setenv("ROBOUSE_HOUSEHOLD_CYCLES_DEVICE", "gpu")
+    gpu = cycles.condition()
+    monkeypatch.setenv("ROBOUSE_HOUSEHOLD_CYCLES_DEVICE", "cpu")
+    assert cycles.condition() == gpu  # the device is recorded beside the condition, never in it
+    assert "device" not in gpu and gpu["version"] == cycles.CYCLES_VERSION
+
+
 def test_cycles_refuses_extensions_that_draw(pkg, monkeypatch):
     from robouse.backends.household.package import PackageError
     from robouse.backends.household.sim import HouseholdSim
