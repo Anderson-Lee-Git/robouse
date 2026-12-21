@@ -301,6 +301,7 @@ class HouseholdSim:
         self.tracer = None  # the physical-state trace (state_trace.Tracer), set by the backend
         self.infra_error: str | None = None
         self._renderers: dict = {}
+        self.cycles = None  # the opt-in Blender Cycles renderer (use_cycles); None: MuJoCo's renderer (OSMesa)
         self.tick = 0
         self.ik_refusals = 0
         self.last_ik: dict | None = None
@@ -572,7 +573,51 @@ class HouseholdSim:
             "robot_forward": [round(float(v), 4) for v in self.forward],
         }
 
+    def use_cycles(self, workdir) -> None:
+        """Render every image with Blender Cycles (cycles/); refused before the episode starts for a scene the Cycles
+        renderer cannot draw. `workdir` is a callable giving the scratch folder at the first render."""
+        from .cycles.scene import UnsupportedScene, check_model
+
+        drawing = [k for k, cls in self.ext_classes.items() if callable(getattr(cls, "before_render", None))]
+        if drawing:
+            raise PackageError(f"Cycles rendering does not support extensions that draw ({', '.join(drawing)})")
+        try:
+            check_model(self.model)
+        except UnsupportedScene as e:
+            raise PackageError(str(e)) from None
+        self.cycles = SimpleNamespace(workdir=workdir, renderer=None, cache={})
+
+    def _render_cycles(self, camera: str, width: int, height: int) -> np.ndarray:
+        from .cycles.client import CyclesRenderer
+
+        c = self.cycles
+        d = self.data
+        h = hashlib.sha256()
+        for a in (d.qpos, d.mocap_pos, d.mocap_quat, self.model.geom_rgba, self.model.mat_rgba):
+            h.update(np.ascontiguousarray(a).tobytes())
+        key = (width, height, float(d.time), h.hexdigest())
+        hit = c.cache.get(camera)
+        if hit is not None and hit[0] == key:  # nothing visible changed since this camera's last image
+            return hit[1].copy()
+        try:
+            if c.renderer is None:
+                c.renderer = CyclesRenderer(self.model, c.workdir())
+            img = c.renderer.render(d, camera, width, height)
+        except Exception as e:  # noqa: BLE001 - recorded for the researcher; the agent sees a neutral error
+            self.infra_error = f"cycles: {type(e).__name__}: {e}"[:2000]
+            raise InternalError() from None
+        c.cache[camera] = (key, img)
+        return img.copy()
+
+    def cycles_summary(self) -> dict | None:
+        c = self.cycles
+        if c is None:
+            return None
+        return c.renderer.summary() if c.renderer is not None else {"frames": 0}
+
     def render(self, camera: str, width: int, height: int) -> np.ndarray:
+        if self.cycles is not None:
+            return self._render_cycles(camera, width, height)
         key = (width, height)
         r = self._renderers.get(key)
         if r is None:
@@ -585,6 +630,9 @@ class HouseholdSim:
 
     def close(self) -> None:
         self._close_extensions()
+        if self.cycles is not None and self.cycles.renderer is not None:
+            self.cycles.renderer.close()
+            self.cycles.renderer = None
         for r in self._renderers.values():
             try:
                 r.close()

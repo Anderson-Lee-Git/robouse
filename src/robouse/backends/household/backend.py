@@ -68,6 +68,16 @@ def resolve_package(spec: dict) -> Path:
     return pkg
 
 
+def _renderer(spec: dict) -> str:
+    """`osmesa` (MuJoCo's renderer, the default) or `cycles` (opt-in): the spec's `renderer`, else
+    ROBOUSE_HOUSEHOLD_RENDERER. The Cycles package is imported only when one of them is set."""
+    if spec.get("renderer") is None and not config.env("ROBOUSE_HOUSEHOLD_RENDERER"):
+        return "osmesa"
+    from .cycles import renderer_name
+
+    return renderer_name(spec.get("renderer"))
+
+
 def worker_python() -> str:
     """ROBOUSE_HOUSEHOLD_PYTHON: the interpreter (or wrapper) of the simulation worker; empty: in this process."""
     return config.env("ROBOUSE_HOUSEHOLD_PYTHON").strip()
@@ -101,6 +111,9 @@ class HouseholdBackend(Backend):
         self.render_size = self.ep.render_size
         self.settle_steps = self.ep.settle_steps
         self.sim = HouseholdSim(self.ep)
+        self.renderer = _renderer(spec)
+        if self.renderer == "cycles":  # opt-in (cycles/); with it off nothing here changes
+            self.sim.use_cycles(self._cycles_workdir)
         if self.control == "text":  # Text episodes do not run the goal plugin
             self.sim.goal_cls = None
         self._notes: list[dict] = []
@@ -295,6 +308,24 @@ class HouseholdBackend(Backend):
         """Session hook: the episode's run folder, where the physical-state trace goes."""
         self._run_dir = Path(run_dir)
 
+    def _cycles_workdir(self) -> Path:
+        """Scratch folder of the Cycles renderer: a new folder in ROBOUSE_HOUSEHOLD_CYCLES_WORKDIR, else cycles-work/
+        in the run folder (researcher-only), else a temporary folder. Removed when the episode closes."""
+        import tempfile
+
+        base = config.env("ROBOUSE_HOUSEHOLD_CYCLES_WORKDIR").strip()
+        if base:
+            Path(base).expanduser().mkdir(parents=True, exist_ok=True)
+            return Path(tempfile.mkdtemp(prefix="cycles-", dir=Path(base).expanduser()))
+        if self._run_dir is not None:
+            return self._run_dir / "cycles-work"
+        return Path(tempfile.mkdtemp(prefix="cycles-"))
+
+    def render_record(self, width: int, height: int):
+        if self.renderer == "cycles":  # a video at a chosen size (ROBOUSE_RECORD_SIZE) comes from Cycles too
+            return self.sim.render(self.camera, int(width), int(height))
+        return super().render_record(width, height)
+
     def reset(self, seed: int) -> None:
         self._finish_trace(None)
         self.sim.tracer = None
@@ -325,6 +356,12 @@ class HouseholdBackend(Backend):
                 self._trace_status = self.tracer.status()
                 self.tracer = None
                 self.sim.tracer = None
+
+    def _cycles_render(self) -> dict:
+        from .cycles import condition, device
+
+        cycles = {**condition(), "device": device(), "timing": self.sim.cycles_summary()}  # device: recorded only
+        return {**RENDER, "renderer": "cycles", "cycles": cycles}
 
     def mj_model_data(self):
         return self.sim.model, self.sim.data
@@ -387,7 +424,7 @@ class HouseholdBackend(Backend):
                 "control": self.control,
                 "robot": sim.rs.type,
                 "physics": {"version": PHYSICS_VERSION, **PHYSICS},
-                "render": dict(RENDER),
+                "render": dict(RENDER) if self.renderer != "cycles" else self._cycles_render(),
                 "robot_base": {
                     "pos": self.ep.base_pos,
                     "quat": self.ep.base_quat,
