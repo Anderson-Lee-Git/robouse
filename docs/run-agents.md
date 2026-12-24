@@ -186,7 +186,7 @@ Model harnesses run in a sandbox that hides the trial's run folder, the task fol
 
 The sandbox is a deny list, not a container. It keeps an agent from stumbling on the answer, not one that looks for it:
 
-- The agent runs as your user and can read the rest of the machine: folders outside the lists above, such as other checkouts or copies of the tasks you keep elsewhere. Add such paths to `ROBOUSE_SANDBOX_DENY`. On Linux it can also write wherever your user can, outside the denied folders.
+- The agent runs as your user and can read the rest of the machine: folders outside the lists above, such as other checkouts or copies of the tasks you keep elsewhere. Add such paths to `ROBOUSE_SANDBOX_DENY`. On Linux, bubblewrap mounts the host file system read-only outside `/tmp`, `/dev/shm`, the workspace, the episode socket and the agent's own config homes; on macOS, Seatbelt still allows writes outside the denied folders.
 - The network is open, and public copies of the tasks, including reference solutions and verifiers, are on the internet. On Linux, services listening on localhost are reachable too.
 - Environment variables whose names do not mark a credential reach the agent, so a secret kept under another name reaches it too.
 - Episode sockets have no per-trial authentication: the sandbox refuses the agent's connections to other trials' sockets, but any process of your user outside the sandbox can connect to them.

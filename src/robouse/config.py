@@ -49,6 +49,10 @@ ENV: dict[str, str] = {
     "ROBOUSE_GATEWAY_BEARER_ENV": "gateway process only: the provider key variable sent as a Bearer token",
     "ROBOUSE_GATEWAY_DROP_THINKING": "gateway process only: 1 removes `thinking` from Anthropic Messages requests (a "
     "provider without a Responses API, where LiteLLM would send such a request)",
+    "ROBOUSE_GATEWAY_EFFORT": "gateway process only: reasoning effort set as output_config.effort on Anthropic "
+    "Messages requests",
+    "ROBOUSE_GATEWAY_THINKING_TYPE": "gateway process only: thinking.type used when enabling thinking alongside "
+    "ROBOUSE_GATEWAY_EFFORT (default enabled; adaptive for Fireworks)",
     "ROBOUSE_GATEWAY_MOVE_TOOL_IMAGES": "gateway process only: 1 moves the images of Anthropic tool_result blocks into "
     "their user message (Messages translated to chat completions)",
     "ROBOUSE_GATEWAY_KEEP_SIGNATURES": "gateway process only: 1 keeps Gemini's thought signatures for Anthropic "

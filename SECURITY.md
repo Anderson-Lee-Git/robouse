@@ -47,7 +47,7 @@ Only the latest release on [PyPI](https://pypi.org/project/robouse/) gets securi
 
 ### What it does not do
 
-- **It is a deny list, not an allow list.** The macOS profile allows everything by default and denies the paths above. On Linux, bubblewrap binds the whole host file system read-write and hides only the listed paths. Everything else in your home folder and on the machine is readable, and mostly writable, by the agent.
+- **It is a deny list for reads, not a container.** The macOS profile allows everything by default and denies the paths above. On Linux, bubblewrap binds the host file system read-only, mounts writable tmpfs on `/tmp` and `/dev/shm` (with `TMPDIR`/`TEMP`/`TMP` set to `/tmp`), keeps only the trial's workspace, episode socket and own config homes writable, and hides the listed paths. Everything else in your home folder and on the machine remains readable by the agent (and writable on macOS).
 - **Other copies of tasks are readable.** Copies outside the denied places, such as another checkout, a downloaded wheel, an exported dataset or a robohub clone, hold reference solutions and verifiers, and another environment's hf-libero holds LIBERO's scene files and start states. Add such copies to `ROBOUSE_SANDBOX_DENY`, or remove them.
 - **The network is open.** The agent can reach the internet through its shell even without web tools. Public copies of the tasks, including reference solutions and verifiers, are downloadable (the [robohub](https://github.com/benchflow-ai/robohub) repository, the package on PyPI, the upstream benchmarks' sources).
 - **On Linux, services on this machine are reachable.** There is no network namespace, so the agent can connect to anything listening on localhost.

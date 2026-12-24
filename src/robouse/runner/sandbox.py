@@ -89,6 +89,15 @@ HOME_DENIED = (
     ".huggingface",
     ".cache/huggingface/token",
     ".cache/huggingface/stored_tokens",
+    ".config/shell",
+    ".bashrc",
+    ".bash_profile",
+    ".bashrc.local",
+    ".profile",
+    ".zshrc",
+    ".zshenv",
+    ".bash_history",
+    ".zsh_history",
 )
 # Files that hold secrets wherever they are: a project keeps its keys in a .env, which dotenv loaders (Gemini CLI's
 # among them) look for in every folder above the current one. One in a folder above the trial's run folder, its task
@@ -332,16 +341,16 @@ def sandbox_profile(
 def bwrap_args(
     workspace: Path, socket: str, deny: list[Path], own: list[str] | None = None, read_only: list[Path] | None = None
 ) -> list[str]:
-    """The bubblewrap command prefix on Linux: the host file system as it is, a fresh /tmp holding only this trial's
-    workspace and socket, an empty folder over every denied folder and /dev/null over every denied file (none for a
-    denied path inside a folder already hidden, whose mount would show its path), the agent's
-    own homes and the program folders bound back in, the harness's read-only paths bound read-only, and a PID namespace
-    of its own."""
+    """The bubblewrap command prefix on Linux: the host file system bound read-only, fresh writable tmpfs mounts on
+    /tmp and /dev/shm (with TMPDIR/TEMP/TMP redirected to /tmp so host temp dirs outside /tmp do not hit EROFS),
+    writable binds for this trial's workspace, episode socket and own config homes, an empty folder over every denied
+    folder and /dev/null over every denied file (none for a denied path inside a folder already hidden, whose mount
+    would show its path), program folders and harness read-only paths bound read-only, and a PID namespace of its own."""
     args = [
         "bwrap",
         "--die-with-parent",
         "--unshare-pid",
-        "--bind",
+        "--ro-bind",
         "/",
         "/",
         "--dev",
@@ -349,6 +358,17 @@ def bwrap_args(
         "--proc",
         "/proc",
         "--tmpfs",
+        "/tmp",
+        "--tmpfs",
+        "/dev/shm",
+        "--setenv",
+        "TMPDIR",
+        "/tmp",
+        "--setenv",
+        "TEMP",
+        "/tmp",
+        "--setenv",
+        "TMP",
         "/tmp",
     ]
     for p in interpreters():  # read-only, under the denied folders' mounts (a robouse install inside stays hidden)
@@ -393,7 +413,22 @@ def bwrap_works() -> bool:
     AppArmor profile allows bwrap)."""
     if not shutil.which("bwrap"):
         return False
-    probe = ["bwrap", "--bind", "/", "/", "--unshare-pid", "--dev", "/dev", "--proc", "/proc", "true"]
+    probe = [
+        "bwrap",
+        "--ro-bind",
+        "/",
+        "/",
+        "--unshare-pid",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--tmpfs",
+        "/tmp",
+        "--tmpfs",
+        "/dev/shm",
+        "true",
+    ]
     return subprocess.run(probe, capture_output=True, check=False).returncode == 0
 
 

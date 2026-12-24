@@ -348,3 +348,74 @@ def test_gateway_spend_cap_counts_usage_and_refuses_requests_past_the_cap(tmp_pa
 
     s = summarize(tmp_path / "requests.jsonl")
     assert (s["requests"], s["refused_over_cap"], s["spent_usd"]) == (2, 1, pytest.approx(3.68))
+
+
+def test_fireworks_allowlist_and_adaptive_thinking(monkeypatch) -> None:
+    pytest.importorskip("benchflow")
+    pytest.importorskip("litellm")
+    from robouse.harnesses import gateway, gateway_effort
+    from robouse.harnesses.providers import gateway_hook as H
+
+    for bare in (
+        "accounts/fireworks/models/kimi-k3p1-pro",
+        "accounts/fireworks/models/deepseek-v4p1-flash-1017",
+    ):
+        ref = models.resolve("claude-code", f"fireworks/{bare}")
+        assert (ref.provider, ref.bare) == ("fireworks", bare)
+        assert models.accepts_images(ref) is True
+        assert gateway.prices(ref) is not None
+        for eff in ("low", "medium", "high", "max"):
+            assert gateway_effort(ref, eff) == eff
+        with pytest.raises(ValueError, match="takes --reasoning-effort"):
+            gateway_effort(ref, "xhigh")
+
+    for bad in (
+        "fireworks/accounts/fireworks/models/kimi-k3",
+        "fireworks/accounts/fireworks/models/deepseek-v4p1-flash",
+        "fireworks/accounts/fireworks/models/deepseek-v4p1-flash-1214",
+        "fireworks/kimi-k3",
+        "fireworks/kimi-k3p1-pro",
+    ):
+        with pytest.raises(ValueError, match="not allowed on Fireworks"):
+            models.resolve("claude-code", bad)
+
+    # Isolate gateway hook environment and test absent, disabled, and enabled thinking + drop_thinking precedence
+    for var in (
+        "ROBOUSE_GATEWAY_LOG",
+        "ROBOUSE_GATEWAY_SPEND_CAP",
+        "ROBOUSE_GATEWAY_DROP_THINKING",
+        "ROBOUSE_GATEWAY_PRICE",
+        "ROBOUSE_PRICING",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("ROBOUSE_GATEWAY_EFFORT", "medium")
+    monkeypatch.setenv("ROBOUSE_GATEWAY_THINKING_TYPE", "adaptive")
+    hook = H.RobouseGateway()
+    for body in (
+        {"model": "m", "messages": []},
+        {"model": "m", "messages": [], "thinking": {"type": "disabled"}},
+        {"model": "m", "messages": [], "thinking": {"type": "enabled", "budget_tokens": 10000}},
+    ):
+        out = asyncio.run(hook.async_pre_call_hook(None, None, body, "anthropic_messages"))
+        assert out["output_config"] == {"effort": "medium"}
+        assert out["thinking"] == {"type": "adaptive"}
+
+    # drop_thinking takes precedence over effort so thinking is never re-inserted
+    monkeypatch.setenv("ROBOUSE_GATEWAY_DROP_THINKING", "1")
+    drop_hook = H.RobouseGateway()
+    dropped_out = asyncio.run(
+        drop_hook.async_pre_call_hook(
+            None,
+            None,
+            {"model": "m", "messages": [], "thinking": {"type": "enabled", "budget_tokens": 1024}},
+            "anthropic_messages",
+        )
+    )
+    assert "thinking" not in dropped_out and "output_config" not in dropped_out
+
+    # DeepSeek effort allowlist + DEEPSEEK_BASE_URL preserved on openai-completions
+    ds_ref = models.resolve("claude-code", "deepseek/deepseek-flash")
+    for eff in ("low", "high", "max"):
+        assert gateway_effort(ds_ref, eff) == eff
+    with pytest.raises(ValueError, match="takes --reasoning-effort"):
+        gateway_effort(ds_ref, "medium")

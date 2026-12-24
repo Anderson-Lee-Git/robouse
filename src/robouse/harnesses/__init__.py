@@ -200,7 +200,7 @@ GATEWAY_PROTOCOLS = {
 }
 
 
-def _gateway(ref, env: dict, protocol: str):
+def _gateway(ref, env: dict, protocol: str, effort: str | None = None):
     """Start this trial's model gateway (harnesses/gateway.py). The runner passes the trial folder, the image-input
     decision and the spend cap in private variables, removed here so the agent never sees them."""
     from . import gateway
@@ -208,7 +208,7 @@ def _gateway(ref, env: dict, protocol: str):
     run_dir = Path(env.pop("_ROBOUSE_TRIAL_DIR"))
     images = env.pop("_ROBOUSE_IMAGE_INPUT", "1") == "1"
     cap = float(env.pop("_ROBOUSE_SPEND_CAP_USD", "0") or 0)
-    return gateway.start(ref, run_dir, images=images, protocol=protocol, spend_cap_usd=cap)
+    return gateway.start(ref, run_dir, images=images, protocol=protocol, spend_cap_usd=cap, effort=effort)
 
 
 def _gateway_launch(gw, ref, cmd: list[str], env: dict) -> Launch:
@@ -220,6 +220,22 @@ def _gateway_launch(gw, ref, cmd: list[str], env: dict) -> Launch:
         stop_file=gw.stop_file,
         notes={"model": ref.bare, "model_id": ref.id, "provider": ref.provider},
     )
+
+
+def gateway_effort(ref, effort: str | None) -> str | None:
+    """The reasoning effort for a model reached through the gateway: None without one; the effort itself when the
+    model's metadata lists it (`efforts`, e.g. deepseek/deepseek-flash: low, high, max), which Claude Code is given as
+    --effort and the gateway sets on every request (output_config.effort); otherwise a ValueError."""
+    if not effort:
+        return None
+    listed = list((getattr(ref, "meta", None) or {}).get("efforts") or [])
+    if not listed:
+        raise ValueError(
+            "--reasoning-effort applies to gateway models declaring efforts or Claude models on Claude Code's own login only"
+        )
+    if effort not in listed:
+        raise ValueError(f"{ref.id} takes --reasoning-effort {', '.join(listed)}, not {effort}")
+    return effort
 
 
 def _via_gateway(harness: str, model: str) -> object | None:
@@ -241,12 +257,11 @@ def _claude_code(
     for k in CLAUDE_THINKING_VARS:
         env.pop(k, None)
     if model and (ref := _via_gateway("claude-code", model)) is not None:
-        if effort:
-            raise ValueError("--reasoning-effort applies to Claude models on Claude Code's own login only")
+        effort = gateway_effort(ref, effort)
         if resume:
             raise ValueError("a plan-prefill trial resumes Claude models on Claude Code's own login only")
         home = credentials.clean_claude_home(workspace)
-        gw = _gateway(ref, env, GATEWAY_PROTOCOLS["claude-code"])
+        gw = _gateway(ref, env, GATEWAY_PROTOCOLS["claude-code"], **({"effort": effort} if effort else {}))
         env.update(
             {
                 "ANTHROPIC_BASE_URL": gw.url,
@@ -260,7 +275,7 @@ def _claude_code(
                 "CLAUDE_CONFIG_DIR": home,
             }
         )
-        return _gateway_launch(gw, ref, _claude_cmd(prompt, gw.model, prefix, tools, max_turns), env)
+        return _gateway_launch(gw, ref, _claude_cmd(prompt, gw.model, prefix, tools, max_turns, effort or ""), env)
     m = (model or "claude-sonnet-5").removeprefix("anthropic/")
     env.update(credentials.claude_auth())
     env["CLAUDE_CONFIG_DIR"] = credentials.clean_claude_home(workspace)

@@ -6,6 +6,9 @@
   "zai-org/GLM-5.3-Flash": {"input": 0.15, "output": 0.50, "source": "baseten.co/pricing 2026-09-29"},
   "zai-org/GLM-5.2": {"input": 1.40, "output": 4.40, "source": "baseten.co/pricing 2026-09-29"},
   "deepseek-ai/DeepSeek-V4.1-Flash": {"input": 0.30, "output": 1.20, "source": "baseten.co/pricing 2026-09-29"},
+  "deepseek-flash": {"input": 0.30, "cached_input": 0.006, "output": 1.20, "source": "api-docs.deepseek.com/quick_start/pricing 2026-12-18 (peak hours; off-peak is half)"},
+  "accounts/fireworks/models/kimi-k3p1-pro": {"input": 2.00, "cached_input": 0.20, "output": 10.00, "source": "fireworks.ai/pricing 2026-12-22 (standard serverless tier)"},
+  "accounts/fireworks/models/deepseek-v4p1-flash-1017": {"input": 0.30, "cached_input": 0.006, "output": 1.20, "source": "fireworks.ai/pricing 2026-12-22 (standard serverless tier)"},
   "openai/gpt-oss-120b": {"input": 0.10, "output": 0.50, "source": "baseten.co/pricing 2026-09-29"},
   "gemini-4-argon": [
     {"input": 2.00, "output": 10.00, "cached_input": 0.10, "until": "2026-11-30", "source": "ai.google.dev/gemini-api/docs/pricing 2026-10-20 (standard, through 2026-11-30)"},
