@@ -327,6 +327,8 @@ PROVIDER_KEY_PREFIXES = (
     "OPENAI_",
     "BASETEN",
     "OPENROUTER",
+    "DEEPSEEK_",
+    "FIREWORKS_",
     "GLM_",
     "ZAI_",
     # the Gemini API: its key (GEMINI_API_KEY, or GOOGLE_API_KEY), endpoints (GEMINI_API_BASE, LiteLLM's;

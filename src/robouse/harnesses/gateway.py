@@ -108,6 +108,7 @@ def summarize(log: Path) -> dict:
         "images_moved": 0,
         "thinking_dropped": 0,
         "signatures_restored": 0,  # tool_use blocks given back their Gemini thought signature (gateway_hook.py)
+        "effort_requests": 0,  # requests whose output_config.effort the gateway set (start(effort=...))
     }
     if not log.exists():
         return out
@@ -120,6 +121,7 @@ def summarize(log: Path) -> dict:
             out["images_moved"] += r.get("images_moved", 0)
             out["thinking_dropped"] += bool(r.get("thinking_dropped"))
             out["signatures_restored"] += r.get("signatures_restored", 0)
+            out["effort_requests"] += bool(r.get("effort"))
         elif r["event"] == "upstream":
             out["upstream_calls"] += 1
             out["upstream_image_parts"] += r["image_parts"]
@@ -293,6 +295,7 @@ def start(
     protocol: str | None = None,
     spend_cap_usd: float = 0.0,
     timeout: float = 90,
+    effort: str | None = None,
 ) -> Gateway:
     import yaml
     from benchflow.providers.litellm_config import litellm_proxy_config, resolve_litellm_route
@@ -328,6 +331,8 @@ def start(
         "PYTHONPATH": str(d),
         **({"ROBOUSE_GATEWAY_BEARER_ENV": cfg.auth_env} if route.upstream_model.startswith("anthropic/") else {}),
         **({"ROBOUSE_GATEWAY_DROP_THINKING": "1"} if drop_thinking else {}),
+        **({"ROBOUSE_GATEWAY_EFFORT": effort} if effort and not drop_thinking else {}),
+        **({"ROBOUSE_GATEWAY_THINKING_TYPE": "adaptive"} if route.provider_name == "fireworks" else {}),
         **({"ROBOUSE_GATEWAY_MOVE_TOOL_IMAGES": "1"} if moves_tool_result_images(route, protocol) else {}),
         **({"ROBOUSE_GATEWAY_KEEP_SIGNATURES": "1"} if keeps_signatures(route, protocol) else {}),
         **PROXY_ENV,
@@ -367,5 +372,8 @@ def start(
             # True: the gateway removes the agent's extended-thinking setting from its Messages requests
             # (drops_thinking); summarize() counts the requests it was removed from as thinking_dropped
             "drops_thinking": drop_thinking,
+            # the reasoning effort the gateway sets on every Messages request (output_config.effort); summarize()
+            # counts the requests that carried it as effort_requests
+            **({"effort": effort} if effort and not drop_thinking else {}),
         },
     )

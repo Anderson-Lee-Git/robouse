@@ -15,7 +15,9 @@ there as its data URI in text. With $ROBOUSE_GATEWAY_DROP_THINKING=1 (a provider
 it removes `thinking` from an Anthropic Messages request, which LiteLLM would otherwise send to the provider's missing
 Responses endpoint. With $ROBOUSE_GATEWAY_KEEP_SIGNATURES=1 (Anthropic Messages on LiteLLM's Gemini route) it notes the
 thought signature of every tool_use block it sends the agent, and puts it back on a block that comes back without it.
-Nothing else in the request changes (reasoning effort and earlier reasoning items pass through as sent).
+With $ROBOUSE_GATEWAY_EFFORT set (and drop-thinking off), it sets `output_config.effort` on Anthropic Messages requests
+and enables `thinking` using $ROBOUSE_GATEWAY_THINKING_TYPE (default `enabled`; `adaptive` for Fireworks).
+Nothing else in the request changes (earlier reasoning items pass through as sent).
 Right before the upstream call it counts the image parts that actually leave the gateway, and appends one line per
 request to $ROBOUSE_GATEWAY_LOG (JSON: call type, images in, removed, sent upstream). No request content is logged.
 
@@ -245,6 +247,11 @@ class RobouseGateway(CustomLogger):
         self.drop_thinking = os.environ.get("ROBOUSE_GATEWAY_DROP_THINKING") == "1"
         self.move_tool_result_images = os.environ.get("ROBOUSE_GATEWAY_MOVE_TOOL_IMAGES") == "1"
         self.keep_signatures = os.environ.get("ROBOUSE_GATEWAY_KEEP_SIGNATURES") == "1"
+        # the trial's reasoning effort (gateway.start(effort=...)): set on every Messages request as
+        # output_config.effort, with thinking on, whatever the agent sent
+        self.effort = os.environ.get("ROBOUSE_GATEWAY_EFFORT", "")
+        self.explicit_thinking_type = os.environ.get("ROBOUSE_GATEWAY_THINKING_TYPE", "").strip()
+        self.thinking_type = self.explicit_thinking_type or "enabled"
         self.signatures: dict[str, str] = {}  # tool_use id -> the thought signature sent with it (keep_signatures)
         self.spent = 0.0
 
@@ -274,6 +281,16 @@ class RobouseGateway(CustomLogger):
         # a provider without a Responses API: LiteLLM would send a Messages request with thinking enabled there
         dropped = self.drop_thinking and "anthropic" in str(call_type) and data.pop("thinking", None) is not None
         restored = restore_signatures(data, self.signatures) if self.keep_signatures else 0
+        effort = ""
+        if self.effort and not self.drop_thinking and "anthropic" in str(call_type):
+            data["output_config"] = {**(data.get("output_config") or {}), "effort": self.effort}
+            cur = data.get("thinking")
+            if self.explicit_thinking_type:
+                if not isinstance(cur, dict) or cur.get("type") != self.thinking_type:
+                    data["thinking"] = {"type": self.thinking_type}
+            elif not isinstance(cur, dict) or cur.get("type") == "disabled":
+                data["thinking"] = {"type": self.thinking_type}
+            effort = self.effort
         bearer = os.environ.get("ROBOUSE_GATEWAY_BEARER_ENV")
         if bearer and os.environ.get(bearer):  # providers whose Anthropic endpoint wants a Bearer token, not x-api-key
             data["extra_headers"] = {
@@ -290,6 +307,7 @@ class RobouseGateway(CustomLogger):
                 "images_moved": moved,
                 **({"thinking_dropped": True} if dropped else {}),
                 **({"signatures_restored": restored} if restored else {}),
+                **({"effort": effort} if effort else {}),
                 "tool_types": sorted({str(t.get("type")) for t in tools if isinstance(t, dict)})
                 if isinstance(tools, list)
                 else [],

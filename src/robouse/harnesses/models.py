@@ -4,10 +4,12 @@ A model id is provider-prefixed, as in BenchFlow: `glm/glm-5.3` (GLM-5.3 on the 
 `glm` provider), `gemini/gemini-4-argon` (the Gemini API), `openrouter/<org>/<model>`, `anthropic/claude-opus-5-5`,
 `openai/gpt-6-astra`. The provider part names an entry in BenchFlow's provider registry
 (`benchflow.agents.providers.PROVIDERS`); Robo Use keeps no registry of its own. `PENDING_PROVIDERS` holds the entries
-BenchFlow does not ship, in BenchFlow's own `ProviderConfig` shape: `gemini` (the Gemini API with an AI Studio key), and
-`baseten`, which served the earlier GLM-5.3 and Kimi K3 runs (and robouse 0.4.0's defaults) and which their trial
-folders still name. A new run refuses a `baseten/` id (`history_refusal()`). `PENDING_MODELS` adds model metadata to a
-provider BenchFlow ships without it (`openrouter`).
+BenchFlow does not ship, in BenchFlow's own `ProviderConfig` shape: `gemini` (the Gemini API with an AI Studio key),
+`fireworks` (Fireworks AI serverless API, strict two-model allowlist), and `baseten`, which served the earlier GLM-5.3
+and Kimi K3 runs (and robouse 0.4.0's defaults) and which their trial folders still name. A new run refuses a
+`baseten/` id (`history_refusal()`). `PROVIDER_ENDPOINTS` adds missing protocol endpoints to BenchFlow's entries
+(`deepseek` Anthropic Messages), and `PENDING_MODELS` adds model metadata to providers BenchFlow ships without it
+(`deepseek`, `openrouter`).
 
 A bare id keeps working for a harness's own vendor: `claude-*` is Anthropic's, `gpt-*`/`o<n>` OpenAI's and `gemini-*`
 Google's (Gemini CLI). The legacy `-glm` harness names of the September runs read as Baseten's (`legacy()`,
@@ -19,6 +21,7 @@ Capabilities come from the registry's model metadata (`models[].input`, BenchFlo
 
 from __future__ import annotations
 
+import dataclasses
 import sys
 from dataclasses import dataclass
 
@@ -116,6 +119,47 @@ GEMINI = {
     ],
 }
 
+# Fireworks AI serverless API (https://api.fireworks.ai/inference). Serves OpenAI chat completions, OpenAI Responses,
+# and Anthropic Messages (Bearer auth, adaptive thinking + output_config.effort, images in tool_result blocks).
+# Strict allowlist: ONLY accounts/fireworks/models/kimi-k3p1-pro and accounts/fireworks/models/deepseek-v4p1-flash-1017
+# are permitted (never kimi-k3, deepseek-v4p1-flash without 1017, or deepseek-v4p1-flash-1214).
+FIREWORKS_OPENAI_URL = "https://api.fireworks.ai/inference/v1"
+FIREWORKS_ANTHROPIC_URL = "https://api.fireworks.ai/inference"
+FIREWORKS_ALLOWED_MODELS = (
+    "accounts/fireworks/models/kimi-k3p1-pro",
+    "accounts/fireworks/models/deepseek-v4p1-flash-1017",
+)
+FIREWORKS = {
+    "name": "fireworks",
+    "base_url": FIREWORKS_OPENAI_URL,
+    "api_protocol": "openai-completions",
+    "auth_type": "api_key",
+    "auth_env": "FIREWORKS_API_KEY",
+    "endpoints": {
+        "openai-completions": FIREWORKS_OPENAI_URL,
+        "openai-responses": FIREWORKS_OPENAI_URL,
+        "anthropic-messages": FIREWORKS_ANTHROPIC_URL,
+    },
+    "models": [
+        {
+            "id": "accounts/fireworks/models/kimi-k3p1-pro",
+            "name": "Kimi K3.1 Pro",
+            "reasoning": True,
+            "input": ["text", "image"],
+            "contextWindow": 1048576,
+            "efforts": ["low", "medium", "high", "max"],
+        },
+        {
+            "id": "accounts/fireworks/models/deepseek-v4p1-flash-1017",
+            "name": "DeepSeek V4.1 Flash 1017",
+            "reasoning": True,
+            "input": ["text", "image"],
+            "contextWindow": 1048576,
+            "efforts": ["low", "medium", "high", "max"],
+        },
+    ],
+}
+
 # Baseten served the earlier GLM-5.3 and Kimi K3 runs (the legacy -glm names, then baseten/ ids). The entry stays so
 # those trial folders resolve (split(), the image metadata below); a new run refuses a baseten/ id (history_refusal()),
 # and no default, help text or key file uses it. Verified on 2026-09-30 against inference.baseten.co: all three
@@ -126,6 +170,7 @@ GEMINI = {
 BASETEN_URL = "https://inference.baseten.co/v1"
 PENDING_PROVIDERS: dict[str, dict] = {
     "gemini": GEMINI,
+    "fireworks": FIREWORKS,
     "baseten": {
         "name": "baseten",
         "base_url": BASETEN_URL,
@@ -161,6 +206,15 @@ PENDING_PROVIDERS: dict[str, dict] = {
     },
 }
 
+# Endpoints BenchFlow's entry for a provider lacks, by provider and protocol. DeepSeek serves Anthropic Messages at
+# its own URL (api-docs.deepseek.com/guides/anthropic_api, read 2026-12-18), so Claude Code reaches it over Messages
+# unchanged (gateway._same_protocol_route): images in tool results and thinking blocks pass through. Only the missing
+# Messages endpoint is added so BenchFlow's `openai-completions` entry keeps honoring DEEPSEEK_BASE_URL.
+DEEPSEEK_ANTHROPIC_URL = "https://api.deepseek.com/anthropic"
+PROVIDER_ENDPOINTS: dict[str, dict[str, str]] = {
+    "deepseek": {"anthropic-messages": DEEPSEEK_ANTHROPIC_URL},
+}
+
 # Model metadata for providers BenchFlow ships without it, by provider. A model BenchFlow's own entry lists keeps
 # BenchFlow's metadata. OpenRouter, from openrouter.ai/api/v1/models and each model's /endpoints (read 2026-10-20): both
 # models take images and offer tools and tool_choice on every endpoint OpenRouter lists for them. google/gemini-4-argon
@@ -168,6 +222,20 @@ PENDING_PROVIDERS: dict[str, dict] = {
 # Elorian's "visual thinking" model, in research preview since 2026-10-16 and served by Together alone; Elorian
 # documents no image limit.
 PENDING_MODELS: dict[str, list[dict]] = {
+    # DeepSeek's API (api-docs.deepseek.com, read 2026-12-18): deepseek-flash is an alias DeepSeek moves to its newest
+    # Flash checkpoint (DeepSeek-V4.1-Flash-1214 since 2026-12-14); up to 600 images per request; thinking efforts
+    # low, high and max (medium and xhigh are served as high); 1M-token context.
+    "deepseek": [
+        {
+            "id": "deepseek-flash",
+            "name": "DeepSeek Flash",
+            "reasoning": True,
+            "input": ["text", "image"],
+            "contextWindow": 1000000,
+            "maxImages": 600,
+            "efforts": ["low", "high", "max"],
+        },
+    ],
     "openrouter": [
         {
             "id": "google/gemini-4-argon",
@@ -209,6 +277,10 @@ def provider_registry() -> dict:
         ) from e
     for name, fields in PENDING_PROVIDERS.items():
         PROVIDERS.setdefault(name, ProviderConfig(**fields))
+    for name, extra in PROVIDER_ENDPOINTS.items():  # endpoints BenchFlow's own entry lacks; its own entries win
+        cfg = PROVIDERS.get(name)
+        if cfg is not None and any(k not in cfg.endpoints for k in extra):
+            PROVIDERS[name] = dataclasses.replace(cfg, endpoints={**extra, **cfg.endpoints})
     return PROVIDERS
 
 
@@ -255,6 +327,9 @@ def resolve(harness: str, model: str) -> ModelRef:
             )
         else:
             raise ValueError(f"model {model!r} needs a provider prefix, e.g. {ZAI_CODING_PLAN_MODEL}")
+    if provider == "fireworks" and bare not in FIREWORKS_ALLOWED_MODELS:
+        allowed = ", ".join(f"fireworks/{m}" for m in FIREWORKS_ALLOWED_MODELS)
+        raise ValueError(f"model {model!r} is not allowed on Fireworks; only {allowed} are permitted")
     if provider in FIRST_PARTY_IMAGE_PROVIDERS:  # known without BenchFlow: metadata from a pending entry only (gemini)
         listed = PENDING_PROVIDERS.get(provider, {}).get("models", [])
     else:

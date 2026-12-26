@@ -96,7 +96,7 @@ def test_a_harness_puts_no_copy_of_the_prompt_in_the_workspace(harness, model, t
 
     # a model gateway stand-in: the real one starts a LiteLLM proxy for the trial (harnesses/gateway.py)
     gw = SimpleNamespace(url="http://127.0.0.1:9", key="gw", model="m", stats=None, stop=None, stop_file=None)
-    monkeypatch.setattr(harnesses, "_gateway", lambda ref, env, protocol: gw)
+    monkeypatch.setattr(harnesses, "_gateway", lambda ref, env, protocol, effort=None: gw)
     # and a provider registry stand-in with BenchFlow's glm entry and a Responses provider, so the test runs without
     # the llm extra (BenchFlow)
     monkeypatch.setattr(models, "provider_registry", gateway_registry)

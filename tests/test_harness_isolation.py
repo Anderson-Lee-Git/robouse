@@ -607,8 +607,10 @@ def test_each_claude_code_trial_gets_its_own_config_home(tmp_path, monkeypatch) 
     assert homes[0] != homes[1]
 
     gw = SimpleNamespace(url="http://127.0.0.1:1", key="k", model="m", stats={}, stop=lambda: None, stop_file=None)
-    monkeypatch.setattr(harnesses, "_via_gateway", lambda h, m: SimpleNamespace(bare="m", id="p/m", provider="p"))
-    monkeypatch.setattr(harnesses, "_gateway", lambda ref, env, protocol: gw)
+    monkeypatch.setattr(
+        harnesses, "_via_gateway", lambda h, m: SimpleNamespace(bare="m", id="p/m", provider="p", meta={})
+    )
+    monkeypatch.setattr(harnesses, "_gateway", lambda ref, env, protocol, effort=None: gw)
     ws = tmp_path / "c"
     (ws / ".robouse").mkdir(parents=True)
     launch = harnesses.HARNESSES["claude-code"]("p/m", "TASK", ws, None, {"PATH": "/usr/bin"})
@@ -638,8 +640,10 @@ def test_claude_code_runs_at_the_recorded_reasoning_effort_only(tmp_path, monkey
         harnesses.build("other", "m", "TASK", tmp_path, None, {harnesses.EFFORT_ENV: "medium"})
 
     gw = SimpleNamespace(url="http://127.0.0.1:1", key="k", model="m", stats={}, stop=lambda: None, stop_file=None)
-    monkeypatch.setattr(harnesses, "_via_gateway", lambda h, m: SimpleNamespace(bare="m", id="p/m", provider="p"))
-    monkeypatch.setattr(harnesses, "_gateway", lambda ref, env, protocol: gw)
+    monkeypatch.setattr(
+        harnesses, "_via_gateway", lambda h, m: SimpleNamespace(bare="m", id="p/m", provider="p", meta={})
+    )
+    monkeypatch.setattr(harnesses, "_gateway", lambda ref, env, protocol, effort=None: gw)
     with pytest.raises(ValueError, match="Claude Code's own login only"):
         harnesses.HARNESSES["claude-code"]("p/m", "TASK", tmp_path, None, {harnesses.EFFORT_ENV: "medium"})
 
@@ -705,8 +709,10 @@ def test_each_codex_trial_gets_its_own_home(tmp_path, monkeypatch) -> None:
     gw = SimpleNamespace(
         url="http://127.0.0.1:1", key="k", model="m", stats={}, stop=lambda: stopped.append(1), stop_file=None
     )
-    monkeypatch.setattr(harnesses, "_via_gateway", lambda h, m: SimpleNamespace(bare="m", id="p/m", provider="p"))
-    monkeypatch.setattr(harnesses, "_gateway", lambda ref, env, protocol: gw)
+    monkeypatch.setattr(
+        harnesses, "_via_gateway", lambda h, m: SimpleNamespace(bare="m", id="p/m", provider="p", meta={})
+    )
+    monkeypatch.setattr(harnesses, "_gateway", lambda ref, env, protocol, effort=None: gw)
     launch = harnesses.HARNESSES["codex"]("p/m", "TASK", ws, None, {"PATH": "/usr/bin"})
     via = Path(launch.env["CODEX_HOME"])
     assert via.parent == credentials.trial_homes() and not (via / "auth.json").exists() and via != homes[1]
