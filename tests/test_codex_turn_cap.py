@@ -34,7 +34,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 plan = json.loads((HERE / "plan.json").read_text())
-log = HERE / "log.jsonl"
+log = Path(plan.get("log", HERE / "log.jsonl"))
 
 
 def note(**k):
@@ -326,11 +326,13 @@ def test_the_cap_holds_in_the_sandbox(tmp_path, codex_env, monkeypatch) -> None:
 
     if sys.platform.startswith("linux") and not sandbox.bwrap_works():
         pytest.skip("no bubblewrap here")
-    # the stand-in codex outside /tmp, which the sandbox replaces with a fresh one
+    # the stand-in codex outside /tmp, which the sandbox replaces with a fresh one. Its folder is read-only in there, so
+    # it keeps no log: the tool calls' exit codes come from its JSON stream
     with tempfile.TemporaryDirectory(prefix=".tc-", dir=ROOT) as d:
         bin_dir = Path(d)
         monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
-        _fake_codex(bin_dir, tools={"1": 'echo x >> "$CODEX_HOME/hooks.json"'}, tool="robo observe > /dev/null")
+        tools = {"1": 'echo x >> "$CODEX_HOME/hooks.json"'}
+        _fake_codex(bin_dir, log=os.devnull, tools=tools, tool="robo observe > /dev/null")
         res, tdir = _trial("codex", "cubepick-reach-layout-1", tmp_path / "job", 2, monkeypatch, sandbox=True)
         cfg = json.loads((tdir / "config.json").read_text())
         if cfg["sandbox"] == "none":
@@ -339,8 +341,9 @@ def test_the_cap_holds_in_the_sandbox(tmp_path, codex_env, monkeypatch) -> None:
         out = json.loads((tdir / "result.json").read_text())
         assert out["turn_cap"]["reached"] and out["turn_cap"]["model_requests_completed"] == 2
         assert out["turn_cap"]["reached_by"] == "codex-hooks"
-        tools = {e["tool"]: e["rc"] for e in _log(bin_dir) if "tool" in e}
-        assert tools[1] != 0 and tools[2] == 0  # hooks.json is read-only; robo works
+        events = [json.loads(x) for x in (tdir / "agent" / "stdout.jsonl").read_text().splitlines()]
+        rcs = {e["item"]["id"]: e["item"]["exit_code"] for e in events if "exit_code" in e.get("item", {})}
+        assert rcs["c1"] != 0 and rcs["c2"] == 0  # hooks.json is read-only; robo works
 
 
 def _program_codex(codex_bin: Path, submit: bool) -> None:
